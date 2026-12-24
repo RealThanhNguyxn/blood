@@ -812,8 +812,6 @@ priv fn exercise_doc_zero_alloc(
     history.undo_bytes = std.u64.MAX - 2
     history.redo_bytes = 5
     assert !shift_bytes(mut history, step_delta, false)
-    history.undo_bytes = 0
-    history.redo_bytes = 0
 }
 
 test "document boundary, remap and counter helpers perform zero heap allocations" {
