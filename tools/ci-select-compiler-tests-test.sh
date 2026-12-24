@@ -1496,6 +1496,7 @@ put_file r37 compiler/llvm/buf/resize.blood 'fn resize() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_entry.blood 'fn unit_entry() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_input/verify.blood 'fn verify() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/freestanding.blood 'fn freestanding() -> u32 { 1 }'
+put_file r37 compiler/llvm/body/wasm.blood 'priv fn body_wasm() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/wasm.blood 'fn wasm() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/libc.blood 'fn libc() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sigs.blood 'fn sigs() -> u32 { 1 }'
@@ -1647,6 +1648,14 @@ put_file r37 compiler/llvm/llvm_unit_input/verify.blood 'fn verify() -> u32 { 2 
 commit_all r37 edit-unit-verify
 check_select r37 "llvm move: llvm_unit_input/verify.blood selects unit-keys suite" HEAD~1 HEAD 0 <<'EOF'
 compiler/llvm/llvm_unit_keys_tests.blood
+EOF
+put_file r37 compiler/llvm/body/wasm.blood 'priv fn body_wasm() -> u32 { 2 }'
+commit_all r37 edit-body-wasm
+check_select r37 "llvm move: body/wasm.blood selects wasm and body suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/llvm_body_tests.blood
+compiler/llvm/llvm_wasm32_gep_tests.blood
+compiler/llvm/llvm_wasm32_tests.blood
+compiler/llvm/llvm_wasm_rt_tests.blood
 EOF
 put_file r37 compiler/llvm/runtime/wasm.blood 'fn wasm() -> u32 { 2 }'
 commit_all r37 edit-runtime-wasm
@@ -2043,7 +2052,7 @@ put_file r42 pkg/verify/sweep_tests.blood 'test "sw" {}'
 put_file r42 pkg/verify/sync_linear_tests.blood 'test "sl" {}'
 put_file r42 pkg/verify/verify_tests.blood 'test "v" {}'
 put_file r42 pkg/verify/sub/nested_tests.blood 'test "n" {}'
-put_file r42 pkg/verify/conc.blood 'fn conc() -> u32 { 1 }'
+put_file r42 pkg/verify/run.blood 'priv fn run_it() -> u32 { 1 }'
 put_file r42 pkg/verify/shrink.blood 'fn shrink() -> u32 { 1 }'
 put_file r42 pkg/verify/verify_walks.blood 'fn walk_helper() -> u32 { 1 }'
 put_file r42 pkg/verify/package.blood 'package verify'
@@ -2056,9 +2065,9 @@ put_file r42 std/other.blood 'fn o() -> u32 { 1 }'
 put_file r42 std/other_tests.blood 'test "o" {}'
 commit_all r42 base
 
-put_file r42 pkg/verify/conc.blood 'fn conc() -> u32 { 2 }'
-commit_all r42 edit-conc
-check_select r42 "pkg/verify/conc.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
+put_file r42 pkg/verify/run.blood 'priv fn run_it() -> u32 { 2 }'
+commit_all r42 edit-run
+check_select r42 "pkg/verify/run.blood expands to all pkg/verify test files" HEAD~1 HEAD 0 <<'EOF'
 pkg/verify/conc_models_tests.blood
 pkg/verify/shrink_cursor_tests.blood
 pkg/verify/sub/nested_tests.blood
