@@ -90,11 +90,13 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   `.Smoothed`, closed contours keep all non-identical consecutive points, collinear contours
   (within a coordinate-scaled tolerance) are skipped unconditionally, and forward-collinear vertices
   are stripped in `O(n)` time before accumulation (also skipping nearly collinear contours that
-  shrink below 3 vertices), matching reversed retraced edges before lossy `f32` accumulation.
-  Surviving segments are shifted by the integer bitmap origin in `f64` before accumulating exact
-  signed trapezoidal area into a reusable `f32` grid and running a fused row prefix-sum, `u8`
-  quantization (`clamp(|acc|, 0, 1) * 255 + 0.5`), and zeroing pass. `Placement` is Y-down relative
-  to the baseline origin (`top` is negative for ascenders, so `pen_y + placed.top` is the top row).
+  shrink below 3 vertices), matching reversed retraced edges before accumulation. Surviving
+  segments are shifted by the integer bitmap origin and stay in `f64` (no narrowing to `f32`),
+  accumulating signed trapezoidal area into a reusable Q24.40 signed `i64` fixed-point grid (exact,
+  associative addition so opposite edges cancel bit-for-bit regardless of order or winding depth),
+  followed by a fused integer row prefix-sum, `u8` quantization
+  (`((min(|acc|, 2^40) * 255 + 2^39) >> 40)`), and zeroing pass. `Placement` is Y-down relative to
+  the baseline origin (`top` is negative for ascenders, so `pen_y + placed.top` is the top row).
   Empty, out-of-range, degenerate zero-area, and all-zero-coverage glyphs (whose quantized mask has
   no non-zero byte, including tiny positive `pixels_per_em` that round to zero coverage) clear `out`
   and return a zeroed `Placement`; any error leaves `out` untouched and never leaks a dirty
@@ -103,17 +105,18 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   stem darkening. `.Smoothed` (default) applies clean-room parametric geometric outline dilation in
   `f64` when both per-side radii are positive, using a winding-number-preserving offset (Chen and
   McMains 2005) in isotropic `(x / rx, y / ry)` space oriented by the glyph's compensated global
-  signed-area winding. Near-duplicate (`< 1e-5` px) vertices are deduplicated only after collinear
-  stripping, for `.Smoothed` dilation (re-checking length and collinearity when any vertex is
-  removed), before the orientation and degeneracy area checks so area checks and offsetting are
-  invariant under straight-edge subdivision. When total signed area falls within its rounding-error
-  bound, every surviving contour is emitted undilated; otherwise any individual surviving contour
-  within its own error bound (such as a symmetric bowtie) is emitted undilated while the remaining
-  contours are dilated, expanding outer contours and shrinking opposite-winding holes with one rule:
-  convex corners use miters up to `1.5` (otherwise a clamped 3-vertex fan along the
+  signed-area winding. Orientation and degeneracy signed-area checks run on the collinear-stripped
+  contours first (so area checks stay invariant under straight-edge subdivision, and zero-area and
+  retraced contours are emitted undilated without losing vertices). When total signed area falls
+  within its rounding-error bound, every surviving contour is emitted undilated; otherwise any
+  individual surviving contour within its own error bound (such as a symmetric bowtie or an exact
+  retrace) is emitted undilated. Near-duplicate (`< 1e-5` px) vertices are deduplicated only on the
+  remaining contours selected for dilation, skipping any contour that shrinks below 3 vertices or
+  becomes collinear. Dilation expands outer contours and shrinks opposite-winding holes with one
+  rule: convex corners use miters up to `1.5` (otherwise a clamped 3-vertex fan along the
   cancellation-free tangent-difference bisector), and concave corners use a single trimmed miter
-  when the trim fits within half of each incident edge (with `1 + dot >= 0.05`) or a 3-vertex `p_a
-  -> v -> p_b` join otherwise (including exact and numerically antiparallel 180-degree folds).
+  when the trim fits within half of each incident edge (with `1 + dot >= 0.05`) or a 3-vertex
+  `p_a -> v -> p_b` join otherwise (including exact and numerically antiparallel 180-degree folds).
   Collapsed counters, thin arms, and narrow ink traps retain `|winding| >= 1` and stay filled while
   surviving lobes stay open; because the analytic accumulator integrates signed winding, overlapping
   `|winding| >= 2` ribbons inside a partially covered pixel can slightly over-darken that pixel

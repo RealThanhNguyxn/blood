@@ -177,6 +177,27 @@ priv fn build_retraced_glyph(
     )
 }
 
+priv fn push_repeated_points(
+    mut x_values: Vec<i16>,
+    mut y_values: Vec<i16>,
+    mut on_curve: Vec<u8>,
+    points_x: [i16],
+    points_y: [i16],
+    repeats: u64,
+) {
+    let step: u64 = 0
+    while step < repeats {
+        let index: u64 = 0
+        while index < points_x.len() {
+            x_values.push(points_x[index])
+            y_values.push(points_y[index])
+            on_curve.push(1)
+            index += 1
+        }
+        step += 1
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn exercise_raster_atlas_zero_alloc(
     mut rasterizer: Rasterizer,
@@ -391,7 +412,7 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
 
     // Collinear cubic emits one segment; exact-duplicate commands emit no extra vertex;
     // near-duplicate steps (< 1e-5 px, placed after cubic_to so the cubic starts at exact (0, 0))
-    // are kept by FlattenSink and dropped by prepare_dilate_ring_into; move_to closes.
+    // are kept by FlattenSink and dropped by dedup_close_in_place; move_to closes.
     reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
     OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
     OutlineSink.line_to(mut rasterizer.sink, 0.0, 0.0)
@@ -416,13 +437,15 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     assert span.end == 5
     assert rasterizer.sink.vertices.len() == 5
     let simplified: Vec<Point2> = []
-    let .Some((head, _)) = prepare_dilate_ring_into(
+    let .Some((head, _)) = prepare_ring_into(
         rasterizer.sink.vertices.view_of()[span.start.to_u64()..span.end.to_u64()],
         mut simplified,
     ) else {
         assert false
         return
     }
+    assert simplified.len() - head == 5
+    assert dedup_close_in_place(mut simplified, head)
     assert simplified.len() - head == 3
 
     // Exceeding remaining MAX_SEGMENTS in cubic_to fails immediately without pushing.
@@ -432,7 +455,7 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 100.0, 100.0, 100.0, 100.0, 0.0)
     assert rasterizer.sink.error is .Some(Error { kind: .LimitExceeded, .. })
     assert rasterizer.sink.vertices.len() == 1
-    assert rasterizer.sink.segments.is_empty()
+    assert rasterizer.sink.contours.is_empty()
 }
 
 test "keeps flattened quadratic and cubic curves within control-point bounds" {
@@ -963,6 +986,57 @@ test "strips near-corner collinear subdivisions before dedup when smoothing" {
     }
 }
 
+test "checks signed area before near-duplicate dedup on retraced step contours" {
+    // 1,024 upem at 16 ppem with compound F2Dot14 scale 8 (1/2048): 1 unit = 1/131,072 px
+    // (~7.6294e-6 px < 1e-5 px). A B C D C B A has exact zero area; deduplicating before
+    // ring_metrics would turn it into the non-zero parallelogram A B D C and dilate it.
+    let glyphs: Vec<Vec<u8>> = []
+    glyphs.push(simple_glyph(
+        [0, 16_000, 16_000, 32_000, 16_000, 16_000],
+        [0, 0, -1, -1, -1, 0],
+        [1, 1, 1, 1, 1, 1],
+    ))
+    glyphs.push(rect_glyph(0, 0, 1024, 1024))
+    let retraced_compound = comp_header()
+    push_comp_xy(mut retraced_compound, COMP_SCALE, 0, 0, 0, .Byte)
+    retraced_compound.push_u16_be(8)
+    glyphs.push(retraced_compound.into_vec())
+    // Pair with a disjoint [0, 1024]^2 square shifted to x = 2048 (32 px) so total signed area is
+    // non-zero and the per-contour degeneracy check in the second pass runs.
+    let paired_compound = comp_header()
+    push_comp_xy(mut paired_compound, COMP_MORE | COMP_SCALE, 0, 0, 0, .Byte)
+    paired_compound.push_u16_be(8)
+    push_comp_xy(mut paired_compound, 0, 1, 2048, 0, .Word)
+    glyphs.push(paired_compound.into_vec())
+    let square_compound = comp_header()
+    push_comp_xy(mut square_compound, 0, 1, 2048, 0, .Word)
+    glyphs.push(square_compound.into_vec())
+
+    let raw_bytes = font_from_glyphs(glyphs, 1024)
+    let face = Face.from_bytes(raw_bytes.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let square_out: Vec<u8> = []
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+    let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
+    for mode in modes {
+        let options = Rasterizer.Options { pixels_per_em: 16.0, mode }
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let placed = rasterizer.rasterize_into(face, GlyphId.from_u16(2), options, mut out)?
+        assert placed == zero
+        assert out.is_empty()
+
+        let _ = rasterizer.rasterize_into(face, GlyphId.from_u16(4), options, mut square_out)?
+        let square_ink = ink_sum(square_out.view_of())
+        assert square_ink > 0
+        let paired_placed = rasterizer.rasterize_into(face, GlyphId.from_u16(3), options, mut out)?
+        assert pixel_at(out.view_of(), paired_placed, 0, 0) == 0
+        assert pixel_at(out.view_of(), paired_placed, 0, -1) == 0
+        assert ink_sum(out.view_of()) == square_ink
+    }
+}
+
 test "rejects repeated collinear contours and cancels retraced edges in crisp mode" {
     let empty_tail: [i16] = []
     let glyphs: Vec<Vec<u8>> = []
@@ -971,7 +1045,7 @@ test "rejects repeated collinear contours and cancels retraced edges in crisp mo
     // Non-collinear retraced L (3 + 4,096 * 3 + 2 = 12,293 points) alongside a collinear contour.
     glyphs.push(build_retraced_glyph([0, 0, 0], [0, -1, -2], 4_096, [20_000, 20_000], [0, -10]))
     // Same retraced L anchored at x = 0 by a real 1 x 1 box [0, 1] x [-1, 0] so the retraced
-    // diagonal stays at x = 3000 px during f32 accumulation instead of rebasing the origin.
+    // diagonal stays at x = 3000 px during accumulation instead of rebasing the origin.
     glyphs.push(build_retraced_glyph(
         [0, 0, 1, 1], [-1, 0, 0, -1], 4_096, [20_000, 20_000], [0, -10],
     ))
@@ -1011,6 +1085,79 @@ test "rejects repeated collinear contours and cancels retraced edges in crisp mo
     assert pixel_at(out.view_of(), anchored_placed, 3000, 0) == 0
     assert pixel_at(out.view_of(), anchored_placed, 3000, 1) == 0
     assert ink_sum(out.view_of()) == anchor_ink.to_u64()
+}
+
+test "cancels opposite edges exactly across deep winding and multi-column diagonals" {
+    // 2,048 upem at 16 ppem gives exact scale 1/128 px/unit. Adding 1,024 tiny 1/128 px loops
+    // (area 1/16,384 px^2) on top of 2,049 unit loops would lose the tiny deltas in f32 (leaving
+    // 0.0625, byte 16), while Q24.40 i64 addition is associative and cancels to exact zero.
+    let square_points: u64 = (2049 + 1024) * 2 * 4
+    let square_x: Vec<i16> = Vec.with_capacity(square_points)
+    let square_y: Vec<i16> = Vec.with_capacity(square_points)
+    let square_on: Vec<u8> = Vec.with_capacity(square_points)
+    push_repeated_points(
+        mut square_x, mut square_y, mut square_on, [0, 0, 128, 128], [0, 128, 128, 0], 2049,
+    )
+    push_repeated_points(
+        mut square_x, mut square_y, mut square_on, [0, 0, 1, 1], [0, 1, 1, 0], 1024,
+    )
+    push_repeated_points(
+        mut square_x, mut square_y, mut square_on, [0, 128, 128, 0], [0, 0, 128, 128], 2049,
+    )
+    push_repeated_points(
+        mut square_x, mut square_y, mut square_on, [0, 1, 1, 0], [0, 0, 1, 1], 1024,
+    )
+    assert square_x.len() == 24_584
+
+    // Non-dyadic multi-row, multi-column diagonals: (0, 0)-(640, 256) spans 5 x 2 px (2.5
+    // columns/row, crossing 2 and 3 column boundaries), (0, 0)-(192, 1) spans 1.5 px (1 column
+    // boundary), and (0, 0)-(1, 1) adds tiny area at winding depth 2,049 (21,510 points).
+    let triangle_points: u64 = (2049 + 512 + 1024) * 2 * 3
+    let triangle_x: Vec<i16> = Vec.with_capacity(triangle_points)
+    let triangle_y: Vec<i16> = Vec.with_capacity(triangle_points)
+    let triangle_on: Vec<u8> = Vec.with_capacity(triangle_points)
+    push_repeated_points(
+        mut triangle_x, mut triangle_y, mut triangle_on, [0, 640, 0], [0, 256, 256], 2049,
+    )
+    push_repeated_points(
+        mut triangle_x, mut triangle_y, mut triangle_on, [0, 192, 0], [0, 1, 1], 512,
+    )
+    push_repeated_points(
+        mut triangle_x, mut triangle_y, mut triangle_on, [0, 1, 0], [0, 1, 1], 1024,
+    )
+    push_repeated_points(
+        mut triangle_x, mut triangle_y, mut triangle_on, [0, 0, 640], [0, 256, 256], 2049,
+    )
+    push_repeated_points(
+        mut triangle_x, mut triangle_y, mut triangle_on, [0, 0, 192], [0, 1, 1], 512,
+    )
+    push_repeated_points(
+        mut triangle_x, mut triangle_y, mut triangle_on, [0, 0, 1], [0, 1, 1], 1024,
+    )
+    assert triangle_x.len() == 21_510
+
+    let glyphs: Vec<Vec<u8>> = []
+    glyphs.push(simple_glyph(square_x.view_of(), square_y.view_of(), square_on.view_of()))
+    glyphs.push(simple_glyph(triangle_x.view_of(), triangle_y.view_of(), triangle_on.view_of()))
+    let raw_bytes = font_from_glyphs(glyphs, 2048)
+    let face = Face.from_bytes(raw_bytes.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+    let glyph_ids: [u16; 2] = [0, 1]
+    for glyph_index in glyph_ids {
+        let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
+        for mode in modes {
+            out.clear()
+            out.push_bytes(SENTINEL[0..5])
+            let options = Rasterizer.Options { pixels_per_em: 16.0, mode }
+            let placed = rasterizer.rasterize_into(
+                face, GlyphId.from_u16(glyph_index), options, mut out,
+            )?
+            assert placed == zero
+            assert out.is_empty()
+        }
+    }
 }
 
 test "collapses tiny and thin counters instead of inverting them when smoothing" {
@@ -1086,7 +1233,7 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
 
     let _ = rasterizer.rasterize_into(face, GlyphId.from_u16(5), crisp, mut crisp_out)?
     let p_norm = rasterizer.rasterize_into(face, GlyphId.from_u16(5), smooth, mut out)?
-    let normal_segment_count = rasterizer.sink.segments.len()
+    let normal_segment_count = rasterizer.segments.len()
     assert pixel_at(out.view_of(), p_norm, 5, -5) == 0
     assert pixel_at(out.view_of(), p_norm, 3, -5) > 0
     assert pixel_at(out.view_of(), p_norm, 6, -5) > 0
@@ -1099,7 +1246,7 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
         let p_sub = rasterizer.rasterize_into(face, GlyphId.from_u16(gid), smooth, mut sub_out)?
         assert p_sub == p_norm
         assert sub_out == out
-        assert rasterizer.sink.segments.len() == normal_segment_count
+        assert rasterizer.segments.len() == normal_segment_count
     }
 
     // Counters wider than (2*rx, 2*ry) that would invert into a smaller same-sign polygon under
@@ -1150,11 +1297,11 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
         assert pixel_at(out.view_of(), pf, 4, -5) == 255
     }
     let p_d4 = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(3), smooth, mut out)?
-    let diamond_segment_count = rasterizer.sink.segments.len()
+    let diamond_segment_count = rasterizer.segments.len()
     let p_d5 = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(4), smooth, mut sub_out)?
     assert p_d5 == p_d4
     assert sub_out == out
-    assert rasterizer.sink.segments.len() == diamond_segment_count
+    assert rasterizer.segments.len() == diamond_segment_count
     assert pixel_at(sub_out.view_of(), p_d5, 4, -5) == 255
     let p_pert = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(5), smooth, mut sub_out)?
     assert p_pert == p_fsolid
@@ -1586,8 +1733,8 @@ test "enforces segment, dimension, bitmap, and work caps and clears dirty accumu
         mut rasterizer, work_face, GlyphId.from_u16(2), unit, .LimitExceeded, mut out,
     )
     assert rasterizer.accum_dirty_len == 4002 * 10
-    assert rasterizer.accum[2] != 0.0
-    assert rasterizer.accum[4002 + 2] != 0.0
+    assert rasterizer.accum[2] != 0
+    assert rasterizer.accum[4002 + 2] != 0
 
     // Immediately reuse the same Rasterizer on a 10 x 10 triangle (row 0 cols 2..6 must be 0).
     let fresh = Rasterizer.new()
@@ -1598,7 +1745,7 @@ test "enforces segment, dimension, bitmap, and work caps and clears dirty accumu
     assert out == fresh_out
     assert out[2] == 0 && out[5] == 0
     assert rasterizer.accum_dirty_len == 0
-    assert rasterizer.accum[4002 + 2] == 0.0
+    assert rasterizer.accum[4002 + 2] == 0
 }
 
 test "warmed rasterizer and atlas perform zero heap allocations" {

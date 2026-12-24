@@ -34,6 +34,16 @@ priv const MITER_LIMIT: f64 = 1.5
 priv const MITER_MIN_DENOM: f64 = 0.05
 priv const STRAIGHT_TURN_EPS: f64 = 1.0e-12
 
+// Q24.40 signed fixed-point coverage accumulator: integer addition is exact and associative, so
+// opposite edges cancel bit-for-bit regardless of order or winding depth. At most
+// 3 * MAX_SEGMENTS = 786_432 < 2^20 segments can cross a row (each contributing at most
+// ACCUM_ONE plus <= 4098 LSB rounding slack across a row), so |accum[i]| and the row prefix sum
+// stay below 2^61 << std.i64.MAX (never overflowing or reaching std.i64.MIN).
+priv const ACCUM_SHIFT: i64 = 40
+priv const ACCUM_ONE: i64 = 1i64 << 40i64
+priv const ACCUM_HALF: i64 = 1i64 << 39i64
+priv const ACCUM_SCALE: f64 = 1_099_511_627_776.0
+
 /// Outline rendering mode controlling parametric geometric stem darkening.
 @derive(Copy, Eq, Hash, Show)
 pub enum RenderingMode {
@@ -93,14 +103,6 @@ priv struct LineSegment {
 }
 
 @derive(Copy)
-priv struct LocalSegment {
-    priv x0: f32,
-    priv y0: f32,
-    priv x1: f32,
-    priv y1: f32,
-}
-
-@derive(Copy)
 priv struct ContourSpan {
     priv start: u32,
     priv end: u32,
@@ -122,8 +124,8 @@ priv struct IsotropicEdge {
 }
 
 /// Flattening `OutlineSink` that scales Y-up font units into Y-down `f64` pixel space, collects
-/// closed contours (skipping only exact consecutive duplicates), and reuses its owned contour and
-/// segment buffers across calls.
+/// closed contours (skipping only exact consecutive duplicates), and reuses its owned contour
+/// buffers across calls.
 priv struct FlattenSink {
     priv pixels_per_em: f64,
     priv units_per_em: f64,
@@ -135,7 +137,6 @@ priv struct FlattenSink {
     priv contour_start: u32,
     priv segment_count: u32,
     priv error: Option<Error>,
-    priv segments: Vec<LineSegment>,
     priv vertices: Vec<Point2>,
     priv contours: Vec<ContourSpan>,
 }
@@ -146,7 +147,8 @@ pub struct Rasterizer {
     priv sink: FlattenSink,
     priv simplified: Vec<Point2>,
     priv dilated: Vec<Point2>,
-    priv accum: Vec<f32>,
+    priv segments: Vec<LineSegment>,
+    priv accum: Vec<i64>,
     priv accum_dirty_len: u64,
 }
 
@@ -210,12 +212,12 @@ pub fn Rasterizer.new() -> Rasterizer {
             contour_start: 0,
             segment_count: 0,
             error: .None,
-            segments: Vec.new(),
             vertices: Vec.new(),
             contours: Vec.new(),
         },
         simplified: Vec.new(),
         dilated: Vec.new(),
+        segments: Vec.new(),
         accum: Vec.new(),
         accum_dirty_len: 0,
     }
@@ -271,7 +273,6 @@ priv fn reset_flatten_sink(
     sink.contour_start = 0
     sink.segment_count = 0
     sink.error = .None
-    sink.segments.clear()
     sink.vertices.clear()
     sink.contours.clear()
 }
@@ -677,8 +678,9 @@ priv fn prepare_ring_into(ring: [Point2], mut simplified: Vec<Point2>) -> Option
 
 /// Compacts `ring[head..ring.len()]` in place, keeping `ring[head]` and dropping consecutive
 /// vertices (including the wrap-around tail against `ring[head]`) closer than `1e-5` px. Caller
-/// ensures `ring.len() - head >= 3`. Returns `true` when at least one vertex was removed.
-priv fn dedup_close_in_place(head: u64, mut ring: Vec<Point2>) -> bool {
+/// ensures `ring.len() - head >= 3`. Returns `true` when at least one vertex was removed. When at
+/// least 2 vertices survive, every consecutive pair (including wrap-around) has `!points_close`.
+priv fn dedup_close_in_place(mut ring: Vec<Point2>, head: u64) -> bool {
     let end = ring.len()
     let write = head + 1
     let read = head + 1
@@ -699,24 +701,6 @@ priv fn dedup_close_in_place(head: u64, mut ring: Vec<Point2>) -> bool {
     shrunk
 }
 
-/// Prepares `ring` (`ring.len() >= 3`) for dilation into `simplified`: strips forward-collinear
-/// vertices before near-duplicate (`< 1e-5` px) deduplication so subdivisions near a corner or the
-/// `ring[0]` seam cannot drop the corner, then re-checks length and collinearity when deduplication
-/// shrinks the ring. Every surviving consecutive pair (including wrap-around) has `!points_close`.
-priv fn prepare_dilate_ring_into(
-    ring: [Point2],
-    mut simplified: Vec<Point2>,
-) -> Option<(u64, f64)> {
-    let .Some((head, tolerance)) = prepare_ring_into(ring, mut simplified) else { return .None }
-    if dedup_close_in_place(head, mut simplified) {
-        let end = simplified.len()
-        if end - head < 3 || ring_is_collinear(simplified.view_of()[head..end], tolerance) {
-            return .None
-        }
-    }
-    .Some((head, tolerance))
-}
-
 /// Unit tangent, outward unit normal, and length of a deduplicated edge (`|b - a| >= 1e-5`) in
 /// isotropic Y-down space `(x / rx, y / ry)`. Caller ensures `rx` and `ry` are positive `f32`
 /// values widened to `f64` (`>= 1.4e-45`, so `(2^27 / rx)^2` cannot overflow `f64`). In Y-down
@@ -734,12 +718,12 @@ priv fn isotropic_edge(a: Point2, b: Point2, rx: f64, ry: f64, sign: f64) -> Iso
 
 @inline
 priv fn push_offset_point(
+    mut out: Vec<Point2>,
     vertex: Point2,
     ox: f64,
     oy: f64,
     rx: f64,
     ry: f64,
-    mut out: Vec<Point2>,
 ) fails { Error } {
     let px = vertex.x + ox * rx
     let py = vertex.y + oy * ry
@@ -776,14 +760,14 @@ priv fn dilate_ring_into(
         let dot = e0.nx * e1.nx + e0.ny * e1.ny
         let denom = 1.0 + dot
         if std.f64.abs(turn) <= STRAIGHT_TURN_EPS && dot > 0.0 {
-            push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
+            push_offset_point(mut dilated, vertex, e0.nx, e0.ny, rx, ry)?
         } else if turn > STRAIGHT_TURN_EPS
             && !is_backward_collinear(previous, vertex, next_vertex, tolerance_sq) {
             // |n0 + n1|^2 / (1 + dot)^2 == 2 / denom, so this checks |miter| <= MITER_LIMIT.
             if denom * MITER_LIMIT * MITER_LIMIT >= 2.0 {
                 let mx = (e0.nx + e1.nx) / denom
                 let my = (e0.ny + e1.ny) / denom
-                push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
+                push_offset_point(mut dilated, vertex, mx, my, rx, ry)?
             } else {
                 // Clamped 3-vertex fan keeps both offset edges at unit distance up to vertex.
                 // Here denom < 8/9 (dot < -1/9) and turn > 0, so u0 - u1 is parallel to and
@@ -795,9 +779,9 @@ priv fn dilate_ring_into(
                 )
                 let miter_x = (bisector_x / bisector_length) * MITER_LIMIT
                 let miter_y = (bisector_y / bisector_length) * MITER_LIMIT
-                push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
-                push_offset_point(vertex, miter_x, miter_y, rx, ry, mut dilated)?
-                push_offset_point(vertex, e1.nx, e1.ny, rx, ry, mut dilated)?
+                push_offset_point(mut dilated, vertex, e0.nx, e0.ny, rx, ry)?
+                push_offset_point(mut dilated, vertex, miter_x, miter_y, rx, ry)?
+                push_offset_point(mut dilated, vertex, e1.nx, e1.ny, rx, ry)?
             }
         } else if turn < -STRAIGHT_TURN_EPS
             && denom >= MITER_MIN_DENOM
@@ -806,13 +790,13 @@ priv fn dilate_ring_into(
             // half-edges keeps the two ribbons disjoint non-negative trapezoids with zero overlap.
             let mx = (e0.nx + e1.nx) / denom
             let my = (e0.ny + e1.ny) / denom
-            push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
+            push_offset_point(mut dilated, vertex, mx, my, rx, ry)?
         } else {
             // Exact Chen-McMains concave join p_a -> v -> p_b (including exact and numerically
             // antiparallel 180-degree folds), keeping |winding| >= 1 across collapsed regions.
-            push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
-            push_offset_point(vertex, 0.0, 0.0, rx, ry, mut dilated)?
-            push_offset_point(vertex, e1.nx, e1.ny, rx, ry, mut dilated)?
+            push_offset_point(mut dilated, vertex, e0.nx, e0.ny, rx, ry)?
+            push_offset_point(mut dilated, vertex, 0.0, 0.0, rx, ry)?
+            push_offset_point(mut dilated, vertex, e1.nx, e1.ny, rx, ry)?
         }
         previous = vertex
         e0 = e1
@@ -823,7 +807,7 @@ priv fn dilate_ring_into(
 
 /// Appends non-horizontal segments for each non-collinear contour after stripping
 /// forward-collinear vertices, rejecting collinear contours (and matching reversed retraced
-/// edges) before lossy `f32` accumulation.
+/// edges) before accumulation.
 priv fn emit_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
@@ -844,15 +828,17 @@ priv fn emit_contours_into(
 /// `f32`).
 ///
 /// Collinear contours are skipped unconditionally, and forward-collinear vertices are stripped
-/// before near-duplicate (`< 1e-5` px) deduplication and signed-area metrics (also skipping
-/// contours that shrink below 3 vertices or become collinear after deduplication) so orientation,
-/// degeneracy checks, and offsetting are invariant under straight-edge subdivision. When total
-/// signed area falls within its rounding-error bound, every surviving contour is emitted undilated;
-/// otherwise any individual surviving contour within its own error bound (such as a symmetric
-/// bowtie) is emitted undilated while the remaining contours are dilated. Collapsed counters, thin
-/// arms, and narrow ink traps retain `|winding| >= 1` and stay filled while surviving lobes stay
-/// open. Because the analytic accumulator integrates signed winding, overlapping `|winding| >= 2`
-/// ribbons inside a partially covered pixel can slightly over-darken that pixel toward `255`.
+/// before signed-area metrics so orientation and degeneracy checks are invariant under
+/// straight-edge subdivision and preserve every vertex of retraced paths. When total signed area
+/// falls within its rounding-error bound, every surviving contour is emitted undilated; otherwise
+/// any individual surviving contour within its own error bound (such as a symmetric bowtie or an
+/// exact retrace) is emitted undilated. `dedup_close_in_place` (`< 1e-5` px) runs only on the
+/// remaining contours selected for dilation, after both collinear stripping and the orientation and
+/// degeneracy signed-area checks, solely before `dilate_ring_into`, dropping any contour that
+/// collapses below 3 vertices or becomes collinear. Collapsed counters, thin arms, and narrow ink
+/// traps retain `|winding| >= 1` and stay filled while surviving lobes stay open. Because the
+/// analytic accumulator integrates signed winding, overlapping `|winding| >= 2` ribbons inside a
+/// partially covered pixel can slightly over-darken that pixel toward `255`.
 priv fn dilate_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
@@ -871,7 +857,7 @@ priv fn dilate_contours_into(
     let total_error: f64 = 0.0
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some((head, tolerance)) = prepare_dilate_ring_into(ring, mut simplified) else {
+        let .Some((head, tolerance)) = prepare_ring_into(ring, mut simplified) else {
             continue
         }
         let end = simplified.len()
@@ -883,30 +869,32 @@ priv fn dilate_contours_into(
     }
     let total_area = total_sum + total_comp
     if std.f64.abs(total_area) <= total_error {
-        for span in contours {
-            let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-            let .Some((head, _)) = prepare_dilate_ring_into(ring, mut simplified) else { continue }
-            let end = simplified.len()
-            emit_ring_segments(simplified.view_of()[head..end], mut segments)
-        }
+        emit_contours_into(vertices, contours, mut simplified, mut segments)
         return
     }
     let sign: f64 = if total_area > 0.0 { 1.0 } else { -1.0 }
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some((head, tolerance)) = prepare_dilate_ring_into(ring, mut simplified) else {
+        let .Some((head, tolerance)) = prepare_ring_into(ring, mut simplified) else {
             continue
         }
         let end = simplified.len()
-        let active = simplified.view_of()[head..end]
-        let metrics = ring_metrics(active, tolerance)
+        let metrics = ring_metrics(simplified.view_of()[head..end], tolerance)
         if std.f64.abs(metrics.area2) <= metrics.area_error {
             // Preserve symmetric bowties undilated and let retraced paths cancel to zero ink.
-            emit_ring_segments(active, mut segments)
+            emit_ring_segments(simplified.view_of()[head..end], mut segments)
             continue
         }
+        if dedup_close_in_place(mut simplified, head) {
+            let compacted_end = simplified.len()
+            if compacted_end - head < 3
+                || ring_is_collinear(simplified.view_of()[head..compacted_end], tolerance) {
+                continue
+            }
+        }
+        let active_end = simplified.len()
         dilate_ring_into(
-            active,
+            simplified.view_of()[head..active_end],
             rx,
             ry,
             sign,
@@ -965,221 +953,289 @@ priv fn compute_placement(segments: [LineSegment]) -> Placement fails { Error } 
     }
 }
 
-priv fn prepare_accum(mut accum: Vec<f32>, mut dirty_len: u64, needed: u64) {
+/// Rounds a non-negative coverage value in `[0.0, 1.0]` to Q24.40 fixed-point (ties up).
+@inline
+priv fn to_accum(value: f64) -> i64 {
+    (value * ACCUM_SCALE + 0.5).to_i64()
+}
+
+priv fn prepare_accum(mut accum: Vec<i64>, mut dirty_len: u64, needed: u64) {
     if dirty_len > 0 {
-        let zero: f32 = 0.0
-        std.slice.fill(mut accum.slice_mut(0, dirty_len), zero)
+        std.slice.fill(mut accum.slice_mut(0, dirty_len), 0i64)
         dirty_len = 0
     }
-    let cur = accum.len()
-    if cur < needed {
-        accum.reserve(needed - cur)
-        let i = cur
-        while i < needed {
-            accum.push(0.0)
-            i += 1
+    let current = accum.len()
+    if current < needed {
+        accum.reserve(needed - current)
+        let index = current
+        while index < needed {
+            accum.push(0i64)
+            index += 1
         }
     }
 }
 
+/// Caller ensures `0 <= first_column < last_column <= width`, `0.0 <= row_height <= 1.0`,
+/// `total == to_accum(row_height)`, and `direction` is `1` or `-1`.
 @inline
 priv fn accum_multi_col(
-    mut accum: [f32],
+    mut accum: [i64],
     row_base: u64,
-    c0: u64,
-    c1: u64,
-    lo_x: f32,
-    hi_x: f32,
-    sh: f32,
+    first_column: u64,
+    last_column: u64,
+    lo_x: f64,
+    hi_x: f64,
+    row_height: f64,
+    total: i64,
+    direction: i64,
 ) {
-    // Since c0 < c1 <= w, hi_x >= 1.0 and hi_x - lo_x >= 2^-24, so step_h stays finite in f32.
-    let step_h = sh / (hi_x - lo_x)
-    let first_f = (c0 + 1).to_f32() - lo_x
-    let h0 = first_f * step_h
-    let area0 = 0.5 * first_f * h0
-    let rem0 = h0 - area0
-    let i0 = row_base + c0
-    accum[i0] += area0
-
-    let last_f = hi_x - c1.to_f32()
-    let hl = last_f * step_h
-    let reml = 0.5 * last_f * hl
-    let areal = hl - reml
-
-    if c1 == c0 + 1 {
-        accum[i0 + 1] += rem0 + areal
-        accum[i0 + 2] += reml
+    // lo_x < first_column + 1 <= last_column <= hi_x ensures span > 0.0; dividing each fraction
+    // by span before scaling by row_height avoids huge slopes when span is tiny.
+    let span = hi_x - lo_x
+    let first_fraction = (first_column + 1).to_f64() - lo_x
+    let first_height = row_height * (first_fraction / span)
+    let first_area = to_accum(0.5 * first_fraction * first_height)
+    let last_fraction = hi_x - last_column.to_f64()
+    let last_height = row_height * (last_fraction / span)
+    let last_remainder = to_accum(0.5 * last_fraction * last_height)
+    let first_index = row_base + first_column
+    accum[first_index] += direction * first_area
+    if last_column == first_column + 1 {
+        accum[first_index + 1] += direction * (total - first_area - last_remainder)
+        accum[first_index + 2] += direction * last_remainder
     } else {
-        let half_step = 0.5 * step_h
-        accum[i0 + 1] += rem0 + half_step
-        let c = i0 + 2
-        let c_end = row_base + c1
-        while c < c_end {
-            accum[c] += step_h
-            c += 1
+        // last_column >= first_column + 2 keeps span >= 1.0 in f64 (for example,
+        // 2.0 - (1.0 - 2^-53) rounds to 1.0), so step_height stays in [0.0, 1.0].
+        let step_height = row_height / span
+        let first_remainder = first_height * (1.0 - 0.5 * first_fraction)
+        // first_fraction * (1 - 0.5 * first_fraction) <= 0.5, so the sum stays in [0.0, 1.0].
+        let second_delta = to_accum(first_remainder + 0.5 * step_height)
+        let middle_delta = to_accum(step_height)
+        let middle_count = (last_column - first_column - 2).to_i64()
+        // Absorb the <= 0.5 * (middle_count + 4) + 1 LSB rounding residual so the row sum equals
+        // direction * total identically.
+        let accounted = first_area + second_delta + middle_delta * middle_count + last_remainder
+        let last_delta = total - accounted
+        accum[first_index + 1] += direction * second_delta
+        let signed_middle = direction * middle_delta
+        let index = first_index + 2
+        let last_index = row_base + last_column
+        while index < last_index {
+            accum[index] += signed_middle
+            index += 1
         }
-        accum[c_end] += half_step + areal
-        accum[c_end + 1] += reml
+        accum[last_index] += direction * last_delta
+        accum[last_index + 1] += direction * last_remainder
     }
 }
 
-/// Accumulates one row slice of signed height `sh` into `accum` (stride `w + 2`, so `c1 == w`
-/// writes safely into the two trailing sentinel columns `w` and `w + 1`).
+/// Accumulates one row slice of height `row_height` in `[0.0, 1.0]` and `direction` (`1` or `-1`)
+/// into `accum` (stride `width + 2`, so `last_column == width` writes safely into the two trailing
+/// sentinel columns `width` and `width + 1`).
 @inline
 priv fn accum_row_span(
-    mut accum: [f32],
+    mut accum: [i64],
     row_base: u64,
-    w_f: f32,
-    rx0: f32,
-    rx1: f32,
-    sh: f32,
+    width_f64: f64,
+    row_x0: f64,
+    row_x1: f64,
+    row_height: f64,
+    direction: i64,
     mut work_left: u64,
 ) fails { Error } {
-    let (lo_raw, hi_raw) = if rx0 <= rx1 { (rx0, rx1) } else { (rx1, rx0) }
-    let lo_x = std.f32.clamp(lo_raw, 0.0, w_f)
-    let hi_x = std.f32.clamp(hi_raw, 0.0, w_f)
-    let c0 = lo_x.to_u64()
-    let c1 = hi_x.to_u64()
-    if c0 == c1 {
-        let mid = 0.5 * (lo_x + hi_x) - c0.to_f32()
-        let area = (1.0 - mid) * sh
-        let index = row_base + c0
-        accum[index] += area
-        accum[index + 1] += sh - area
+    let (lo_raw, hi_raw) = if row_x0 <= row_x1 { (row_x0, row_x1) } else { (row_x1, row_x0) }
+    let lo_x = std.f64.clamp(lo_raw, 0.0, width_f64)
+    let hi_x = std.f64.clamp(hi_raw, 0.0, width_f64)
+    let first_column = lo_x.to_u64()
+    let last_column = hi_x.to_u64()
+    let total = to_accum(row_height)
+    if first_column == last_column {
+        let column_x = first_column.to_f64()
+        let midpoint = 0.5 * ((lo_x - column_x) + (hi_x - column_x))
+        let area = to_accum((1.0 - midpoint) * row_height)
+        let index = row_base + first_column
+        accum[index] += direction * area
+        accum[index + 1] += direction * (total - area)
     } else {
-        charge_work(mut work_left, c1 - c0, 0)?
-        accum_multi_col(mut accum, row_base, c0, c1, lo_x, hi_x, sh)
+        charge_work(mut work_left, last_column - first_column, 0)?
+        accum_multi_col(
+            mut accum,
+            row_base,
+            first_column,
+            last_column,
+            lo_x,
+            hi_x,
+            row_height,
+            total,
+            direction,
+        )
     }
 }
 
-/// Rasterizes one shifted segment with endpoints in `[0, w] x [0, h]` into `accum` (`h` rows of
-/// stride `w + 2`), debiting every crossed row and extra column cell from `work_left`.
+/// Rasterizes one shifted segment with endpoints in `[0, width] x [0, height]` into `accum`
+/// (`height` rows of stride `width + 2`), debiting every crossed row and extra column cell from
+/// `work_left`.
 priv fn raster_line(
-    mut accum: [f32],
-    w: u64,
-    w_f: f32,
-    seg: LocalSegment,
+    mut accum: [i64],
+    width: u64,
+    width_f64: f64,
+    segment: LineSegment,
     mut work_left: u64,
 ) fails { Error } {
-    if seg.y0 == seg.y1 {
+    if segment.y0 == segment.y1 {
         return
     }
-    let (sx, sy, ex, ey, dir): (f32, f32, f32, f32, f32) = if seg.y0 < seg.y1 {
-        (seg.x0, seg.y0, seg.x1, seg.y1, 1.0)
+    let (start_x, start_y, end_x, end_y, direction) = if segment.y0 < segment.y1 {
+        (segment.x0, segment.y0, segment.x1, segment.y1, 1i64)
     } else {
-        (seg.x1, seg.y1, seg.x0, seg.y0, -1.0)
+        (segment.x1, segment.y1, segment.x0, segment.y0, -1i64)
     }
-    // 0.0 <= sy < ey <= h (integer h <= 4096, exact in f32) implies floor(sy) < ceil(ey) <= h.
-    let y_first = sy.to_u64()
-    let y_lim = std.f32.ceil(ey).to_u64()
-    charge_work(mut work_left, y_lim - y_first, 0)?
-    let stride = w + 2
-    if y_first + 1 == y_lim {
-        accum_row_span(mut accum, y_first * stride, w_f, sx, ex, (ey - sy) * dir, mut work_left)?
+    // 0.0 <= start_y < end_y <= height (integer height <= 4096, exact in f64) implies
+    // floor(start_y) < ceil(end_y) <= height.
+    let y_first = start_y.to_u64()
+    let y_limit = std.f64.ceil(end_y).to_u64()
+    charge_work(mut work_left, y_limit - y_first, 0)?
+    let stride = width + 2
+    if y_first + 1 == y_limit {
+        accum_row_span(
+            mut accum,
+            y_first * stride,
+            width_f64,
+            start_x,
+            end_x,
+            end_y - start_y,
+            direction,
+            mut work_left,
+        )?
         return
     }
-    let last_row = y_lim - 1
-    if sx == ex {
-        let cx = std.f32.clamp(sx, 0.0, w_f)
-        let c0 = cx.to_u64()
-        let frac_l = cx - c0.to_f32()
-        let a_unit = (1.0 - frac_l) * dir
-        let r_unit = frac_l * dir
-        let top_h = (y_first + 1).to_f32() - sy
-        let index = y_first * stride + c0
-        accum[index] += a_unit * top_h
-        accum[index + 1] += r_unit * top_h
+    let last_row = y_limit - 1
+    if start_x == end_x {
+        let clamped_x = std.f64.clamp(start_x, 0.0, width_f64)
+        let column = clamped_x.to_u64()
+        let left_weight = 1.0 - (clamped_x - column.to_f64())
+        let top_height = (y_first + 1).to_f64() - start_y
+        let top_total = to_accum(top_height)
+        let top_area = to_accum(left_weight * top_height)
+        let index = y_first * stride + column
+        accum[index] += direction * top_area
+        accum[index + 1] += direction * (top_total - top_area)
+        let unit_area = to_accum(left_weight)
+        let signed_left = direction * unit_area
+        let signed_right = direction * (ACCUM_ONE - unit_area)
         let row = y_first + 1
         index += stride
         while row < last_row {
-            accum[index] += a_unit
-            accum[index + 1] += r_unit
+            accum[index] += signed_left
+            accum[index + 1] += signed_right
             row += 1
             index += stride
         }
-        let bot_h = ey - last_row.to_f32()
-        accum[index] += a_unit * bot_h
-        accum[index + 1] += r_unit * bot_h
+        let bottom_height = end_y - last_row.to_f64()
+        let bottom_total = to_accum(bottom_height)
+        let bottom_area = to_accum(left_weight * bottom_height)
+        accum[index] += direction * bottom_area
+        accum[index + 1] += direction * (bottom_total - bottom_area)
         return
     }
-    let sx64 = sx.to_f64()
-    let sy64 = sy.to_f64()
-    let x_slope = (ex.to_f64() - sx64) / (ey.to_f64() - sy64)
-    let cur_y = sy
-    let cur_x = sx
+    let delta_y = end_y - start_y
+    let current_y = start_y
+    let current_x = start_x
     let row = y_first
     let row_base = row * stride
     while row < last_row {
-        let next_y = (row + 1).to_f32()
-        let row_h = next_y - cur_y
-        let next_x = (sx64 + (next_y.to_f64() - sy64) * x_slope).to_f32()
-        accum_row_span(mut accum, row_base, w_f, cur_x, next_x, row_h * dir, mut work_left)?
-        cur_y = next_y
-        cur_x = next_x
+        let next_y = (row + 1).to_f64()
+        let row_height = next_y - current_y
+        // start_y < next_y < end_y keeps t in [0.0, 1.0], so std.f64.lerp bounds next_x within
+        // [min(start_x, end_x), max(start_x, end_x)] without slope overflow.
+        let next_x = std.f64.lerp(start_x, end_x, (next_y - start_y) / delta_y)
+        accum_row_span(
+            mut accum,
+            row_base,
+            width_f64,
+            current_x,
+            next_x,
+            row_height,
+            direction,
+            mut work_left,
+        )?
+        current_y = next_y
+        current_x = next_x
         row += 1
         row_base += stride
     }
-    let final_h = ey - cur_y
-    accum_row_span(mut accum, row_base, w_f, cur_x, ex, final_h * dir, mut work_left)?
+    accum_row_span(
+        mut accum,
+        row_base,
+        width_f64,
+        current_x,
+        end_x,
+        end_y - current_y,
+        direction,
+        mut work_left,
+    )?
 }
 
 priv fn accumulate_segments(
-    segments: [LineSegment],
-    mut accum: Vec<f32>,
+    mut accum: Vec<i64>,
     accum_len: u64,
+    segments: [LineSegment],
     placement: Placement,
 ) fails { Error } {
-    let w = placement.width.to_u64()
-    let w_f = w.to_f32()
+    let width = placement.width.to_u64()
+    let width_f64 = width.to_f64()
     let origin_x = placement.left.to_f64()
     let origin_y = placement.top.to_f64()
     let work_left = MAX_RASTER_WORK
     let grid = accum.slice_mut(0, accum_len)
-    for seg in segments {
-        // Subtract the integer origin in f64 before narrowing to f32; since 0, w, and h (<= 4096)
-        // are exact in f32, rounding monotonicity keeps shifted endpoints in [0, w] x [0, h].
-        let shifted = LocalSegment {
-            x0: (seg.x0 - origin_x).to_f32(),
-            y0: (seg.y0 - origin_y).to_f32(),
-            x1: (seg.x1 - origin_x).to_f32(),
-            y1: (seg.y1 - origin_y).to_f32(),
+    for segment in segments {
+        // origin_x, origin_x + width, origin_y, and origin_y + height are exact integers of
+        // magnitude <= 2^26 + 4096 << 2^53, so IEEE-754 rounding monotonicity keeps shifted
+        // endpoints in [0, width] x [0, height].
+        let shifted = LineSegment {
+            x0: segment.x0 - origin_x,
+            y0: segment.y0 - origin_y,
+            x1: segment.x1 - origin_x,
+            y1: segment.y1 - origin_y,
         }
-        raster_line(mut grid, w, w_f, shifted, mut work_left)?
+        raster_line(mut grid, width, width_f64, shifted, mut work_left)?
     }
 }
 
 /// Fused row prefix-sum, 8-bit coverage quantization, and in-place zeroing of `accum`
-/// (stride `w + 2`, including both trailing sentinel columns). Returns `true` if any output byte
-/// is non-zero.
-priv fn raster_finish(mut accum: [f32], mut out: [u8], w: u64, h: u64) -> bool {
-    let stride = w + 2
-    let a_base: u64 = 0
-    let o_base: u64 = 0
+/// (stride `width + 2`, including both trailing sentinel columns). Returns `true` if any output
+/// byte is non-zero.
+priv fn raster_finish(mut accum: [i64], mut out: [u8], width: u64, height: u64) -> bool {
+    let stride = width + 2
+    let accum_base: u64 = 0
+    let out_base: u64 = 0
     let any_ink = false
     let y: u64 = 0
-    while y < h {
-        let acc: f32 = 0.0
-        let cur_b: u8 = 0
+    while y < height {
+        let running: i64 = 0
+        let current_byte: u8 = 0
         let x: u64 = 0
-        while x < w {
-            let ax = a_base + x
-            let d = accum[ax]
-            if d != 0.0 {
-                accum[ax] = 0.0
-                acc += d
-                let cov = std.f32.clamp(std.f32.abs(acc), 0.0, 1.0)
-                cur_b = (cov * 255.0 + 0.5).to_u8()
-                if cur_b != 0 {
+        while x < width {
+            let accum_index = accum_base + x
+            let delta = accum[accum_index]
+            if delta != 0 {
+                accum[accum_index] = 0
+                running += delta
+                let magnitude = if running < 0 { -running } else { running }
+                let clamped = if magnitude >= ACCUM_ONE { ACCUM_ONE } else { magnitude }
+                // clamped <= 2^40, so clamped * 255 + ACCUM_HALF < 2^48 << std.i64.MAX.
+                current_byte = ((clamped * 255 + ACCUM_HALF) >> ACCUM_SHIFT).to_u8()
+                if current_byte != 0 {
                     any_ink = true
                 }
             }
-            out[o_base + x] = cur_b
+            out[out_base + x] = current_byte
             x += 1
         }
-        accum[a_base + w] = 0.0
-        accum[a_base + w + 1] = 0.0
-        a_base += stride
-        o_base += w
+        accum[accum_base + width] = 0
+        accum[accum_base + width + 1] = 0
+        accum_base += stride
+        out_base += width
         y += 1
     }
     any_ink
@@ -1194,6 +1250,7 @@ priv fn rasterize_collected_into(
     ry: f64,
     mut out: Vec<u8>,
 ) -> Placement fails { Error } {
+    rasterizer.segments.clear()
     rasterizer.sink.close_contour()
     if rasterizer.sink.error is .Some(err) {
         fail err
@@ -1208,17 +1265,17 @@ priv fn rasterize_collected_into(
             ry,
             mut rasterizer.simplified,
             mut rasterizer.dilated,
-            mut rasterizer.sink.segments,
+            mut rasterizer.segments,
         )?
     } else {
         emit_contours_into(
             rasterizer.sink.vertices.view_of(),
             rasterizer.sink.contours.view_of(),
             mut rasterizer.simplified,
-            mut rasterizer.sink.segments,
+            mut rasterizer.segments,
         )
     }
-    let placement = compute_placement(rasterizer.sink.segments.view_of())?
+    let placement = compute_placement(rasterizer.segments.view_of())?
     if placement.width == 0 || placement.height == 0 {
         out.clear()
         return placement
@@ -1229,9 +1286,9 @@ priv fn rasterize_collected_into(
     prepare_accum(mut rasterizer.accum, mut rasterizer.accum_dirty_len, accum_len)
     rasterizer.accum_dirty_len = accum_len
     accumulate_segments(
-        rasterizer.sink.segments.view_of(),
         mut rasterizer.accum,
         accum_len,
+        rasterizer.segments.view_of(),
         placement,
     )?
     let out_len = w * h
