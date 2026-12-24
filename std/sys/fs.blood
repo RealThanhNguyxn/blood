@@ -587,7 +587,11 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         try {
             provide { std.os.Libc } { std.os.rename(from, to)? }
         } catch {
-            std.os.Errno { code } => fail io_of(code, from),
+            std.os.Errno { code } => {
+                // The errno alone cannot say which path failed; a source still standing clears itself.
+                let src_there: bool = try { provide { std.os.Libc } { std.os.exists(from)? } } catch { std.os.Errno { .. } => false };
+                fail io_of(code, if src_there { to } else { from })
+            },
         }
     }
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
@@ -894,7 +898,11 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         try {
             provide { std.os.Libc } { std.os.rename_bytes(from.view_of(), to.view_of())? }
         } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, from.display_safe()),
+            std.os.Errno { code } => {
+                // The errno alone cannot say which path failed; a source still standing clears itself.
+                let src_there: bool = try { provide { std.os.Libc } { std.os.exists_bytes(from.view_of())? } } catch { std.os.Errno { .. } => false };
+                fail std.sys.io_of(code, if src_there { to.display_safe() } else { from.display_safe() })
+            },
         }
     }
     fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {

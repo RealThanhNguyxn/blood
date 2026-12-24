@@ -4544,6 +4544,32 @@ test "win_rename_at_noreplace: handle-relative file, dir, collision, rollback, a
     }
 }
 
+fn rename_err_path(from: str, to: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?;
+        ""
+    } catch {
+        std.sys.IoError { path, .. } => path,
+    }
+}
+
+test "SystemFs.rename names the destination when the source still stands" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("rename_err_path")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let file = std.r#test.TempDir.join(td, "a.txt")?
+        std.sys.Fs.write(file, [1])?
+        assert rename_err_path(file, "$dir/nodir/b.txt") == "$dir/nodir/b.txt"
+        assert rename_err_path("$dir/missing.txt", "$dir/b.txt") == "$dir/missing.txt"
+        std.sys.Fs.create_dir("$dir/srcdir")?
+        std.sys.Fs.create_dir("$dir/full")?
+        std.sys.Fs.write("$dir/full/f.txt", [1])?
+        assert rename_err_path("$dir/srcdir", "$dir/full") == "$dir/full"
+    }
+}
+
 fn resolve_err_is(path: str, want: std.sys.IoKind) -> bool needs { std.sys.Fs } {
     try {
         let _ = std.sys.Fs.resolve(path)?;
