@@ -291,8 +291,8 @@ priv fn sat_export_fn_unit(sym_name: str, seed: u64, export_name: Option<str>, a
     }
     let strs: Vec<str> = []
     let body = blood.link.write_function(f, mut strs, compiler.WIRE_VERSION)?
-    let unit = blood.Unit { hash: h, strings: strs, body, types: [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }], refs: [], type_args: [] }
-    DirectFnUnit { fname: compiler.symbol_fn_file_name(sh), id: uid, content: h, unit, unit_refs: [], refs: [], counted: false, uses_arena_cone: arena, uses_frame_cone: frame }
+    let unit = blood.Unit { hash: h, strings: strs, body, types: [.Scalar(.U64)], refs: [.Here], type_args: [] }
+    DirectFnUnit { fname: compiler.symbol_fn_file_name(sh), id: uid, content: h, unit, unit_refs: [.Some(h)], refs: [], counted: false, uses_arena_cone: arena, uses_frame_cone: frame }
 }
 
 test "std_archive_key normalizes Dev/Test vs Release, distinguishes O1/O3, and ignores version/backend/paths" {
@@ -687,6 +687,7 @@ test "std_archive_unit_stamp folds export cones only for @export units" {
     let dep = emit_shard_dep_index(sat_empty_table("x86_64-unknown-linux-gnu", em))
     let nc = emit_refs_cache()
     let plain_tt = sat_export_fn_unit("std.sa.plain", 40u64, .None, true, true)?
+    assert blood.link.decode_unit_parts(plain_tt.content, plain_tt.unit, plain_tt.unit_refs, plain_tt.unit.body)?.export_name is .None
     let plain_tf = sat_export_fn_unit("std.sa.plain", 40u64, .None, true, false)?
     let plain_ft = sat_export_fn_unit("std.sa.plain", 40u64, .None, false, true)?
     let plain_ff = sat_export_fn_unit("std.sa.plain", 40u64, .None, false, false)?
@@ -711,6 +712,7 @@ test "std_archive_unit_stamp folds export cones only for @export units" {
     assert st_plain_elide == blood.digest("b2.emit.std-archive-stamp.v3", stamp_buf.view_of())
 
     let exp_tt = sat_export_fn_unit("std.sa.exp", 41u64, .Some("c_sa_exp"), true, true)?
+    assert blood.link.decode_unit_parts(exp_tt.content, exp_tt.unit, exp_tt.unit_refs, exp_tt.unit.body)?.export_name == .Some("c_sa_exp")
     let exp_tf = sat_export_fn_unit("std.sa.exp", 41u64, .Some("c_sa_exp"), true, false)?
     let exp_ft = sat_export_fn_unit("std.sa.exp", 41u64, .Some("c_sa_exp"), false, true)?
     let exp_ff = sat_export_fn_unit("std.sa.exp", 41u64, .Some("c_sa_exp"), false, false)?
@@ -730,6 +732,15 @@ test "std_archive_unit_stamp folds export cones only for @export units" {
     assert st_elide_tt != st_elide_tf && st_elide_tt != st_elide_ft && st_elide_tt != st_elide_ff
     assert st_elide_tf != st_elide_ft && st_elide_tf != st_elide_ff && st_elide_ft != st_elide_ff
     assert st_elide_tt != st_tt && st_elide_tf != st_tf && st_elide_ft != st_ft && st_elide_ff != st_ff
+
+    // Malformed frames with non-empty body and strings fail closed as exported.
+    let bad_base = sat_export_fn_unit("std.sa.bad", 42u64, .Some("c_sa_bad"), true, true)?
+    let bad_unit = blood.Unit { refs: [], ..bad_base.unit.clone() }
+    let bad_tt = DirectFnUnit { unit: bad_unit.clone(), unit_refs: [], ..bad_base.clone() }
+    let bad_ff = DirectFnUnit { unit: bad_unit, unit_refs: [], uses_arena_cone: false, uses_frame_cone: false, ..bad_base }
+    assert bad_ff.unit.body.len() > 0 && bad_ff.unit.strings.len() > 0
+    assert try { let _ = blood.link.decode_unit_parts(bad_ff.content, bad_ff.unit, bad_ff.unit_refs, bad_ff.unit.body)?; false } catch { blood.Unsupported { .. } => true, std.Malformed { .. } => true }
+    assert std_archive_unit_stamp(dep, bad_tt, mut nc) != std_archive_unit_stamp(dep, bad_ff, mut nc)
 
     let src1 = compiler.UnitSource { file: "std/text.blood", name: "std.sa.plain", line: 10u32, expr_locs: [compiler.SourceLineCol { line: 12u32, col: 5u32 }] }
     let src_line = compiler.UnitSource { line: 11u32, ..src1.clone() }
@@ -2957,13 +2968,13 @@ test "prepare_std_archive_ir preserves elide_heap_deadline and matches clean non
 
         let h_budgeted = sat_hash(9101u64)
         let h_leaf = sat_hash(9102u64)
-        let u8_ty: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }]
+        let u8_ty: Vec<compiler.BirTypeNode> = [.Scalar(.U8)]
         let f_budgeted = sat_bir_fn([], [], [0u32], 0u32, [
-            compiler.BirOp.Call { dst: 0u32, callee: 1u32, args: [] },
+            .Call { dst: 0u32, callee: 1u32, args: [] },
         ], 0u32, false, false)
         f_budgeted.budget = .Some(compiler.BirBudget { max_buffer_copies: .None, max_heap_allocs: .Some(0u64), max_steps: .None })
         let f_leaf = sat_bir_fn([], [], [0u32], 0u32, [
-            compiler.BirOp.Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 0u64 } },
+            .Const { dst: 0u32, value: .Scalar { scalar: .U8, bits: 0u64 } },
         ], 0u32, false, true)
 
         let u_budgeted = sat_bir_unit(h_budgeted, f_budgeted, u8_ty, 2u64)?
@@ -2972,7 +2983,7 @@ test "prepare_std_archive_ir preserves elide_heap_deadline and matches clean non
             blood.link.LinkUnit { id: h_budgeted, unit: u_budgeted, refs: [.Some(h_budgeted), .Some(h_leaf)] },
             blood.link.LinkUnit { id: h_leaf, unit: u_leaf, refs: [.Some(h_leaf)] },
         ]
-        let sig_u8 = sat_fn_sig_nullary(blood.TyNode.Int { signed: false, bits: 8u8 })
+        let sig_u8 = sat_fn_sig_nullary(.Int { signed: false, bits: 8u8 })
         let syms = blood.query.PureSymbolTable.empty()
         syms.base.insert(h_budgeted, compiler.public_symbol("std.sa.hb_budgeted"))
         syms.counts.insert(h_budgeted, 1u64)
@@ -2980,10 +2991,10 @@ test "prepare_std_archive_ir preserves elide_heap_deadline and matches clean non
         syms.counts.insert(h_leaf, 1u64)
         let closed = blood.query.finish_closed_program(
             target,
-            blood.query.CloseEntrySeed.Main { lineage: blood.ingest.Lineage { hi: 91u64, lo: 1u64 }, hash: h_budgeted },
+            .Main { lineage: blood.ingest.Lineage { hi: 91u64, lo: 1u64 }, hash: h_budgeted },
             move link_units,
             blood.Sigs {
-                lineages: [blood.DefSubject.Instance { id: h_budgeted }, blood.DefSubject.Instance { id: h_leaf }],
+                lineages: [.Instance(h_budgeted), .Instance(h_leaf)],
                 slot: [],
                 defs: [h_budgeted, h_leaf],
                 sigs: [sig_u8.clone(), sig_u8],
@@ -3016,8 +3027,8 @@ test "prepare_std_archive_ir preserves elide_heap_deadline and matches clean non
             members: move prepared.members,
         }
         let (plan, inp, _, _) = emit_build_direct_input(closed.clone(), .Dev, "", cc, "", em, 1u64, .None)?
-        let node_budgeted = blood.query.CloseNode.Inst { memo: h_budgeted }
-        let node_leaf = blood.query.CloseNode.Inst { memo: h_leaf }
+        let node_budgeted = blood.query.CloseNode.Inst(h_budgeted)
+        let node_leaf = blood.query.CloseNode.Inst(h_leaf)
         {
             let .Some(fu_b) = inp.fn_units.get_view(node_budgeted) else { assert false; return }
             // unit_local_cones seeds uses_frame_cone whenever f.budget is Some; uses_arena_cone stays false.
