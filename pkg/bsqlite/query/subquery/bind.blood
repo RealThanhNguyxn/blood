@@ -1071,7 +1071,7 @@ priv fn set_cond_hint(mut q: Query, e: ExprId, mode: BetweenMode) {
 }
 
 @derive(Copy, Eq)
-priv enum CondMemo {
+priv enum CondCloneCache.Memo {
     Unseen,
     Keep,
     Cloned(ExprId),
@@ -1081,54 +1081,54 @@ priv enum CondMemo {
 /// `(orig_expr, mode, allow_collate)`, bounding expansion to `O(orig_len)`.
 priv struct CondCloneCache {
     priv orig_len: u64,
-    priv slots: Vec<CondMemo> = [],
+    priv slots: Vec<CondCloneCache.Memo> = [],
 }
 
 priv fn clone_cond_alias(mut q: Query, e: ExprId, mode: BetweenMode, allow_collate: bool, depth: u32, mut cache: CondCloneCache) -> Option<ExprId> {
     if depth >= MAX_EXPR_DEPTH || mode is .Value { return .None }
-    if !allow_collate && q.exprs[e.raw].collate is .Some(_) { return .None }
-    let idx: u64 = e.raw.to_u64()
+    let idx = e.raw.to_u64()
     if idx >= cache.orig_len { return .None }
+    if !allow_collate && q.exprs[e.raw].collate is .Some { return .None }
     if cache.slots.len() == 0 {
         cache.slots = Vec.filled(cache.orig_len * 4, .Unseen)
     }
-    let slot: u64 = idx * 4 + (if mode is .CondTrue { 0u64 } else { 2u64 }) + (if allow_collate { 1u64 } else { 0u64 })
+    let slot = idx * 4 + (if mode is .CondTrue { 0 } else { 2 }) + (if allow_collate { 1 } else { 0 })
     match cache.slots[slot] {
         .Keep => return .None,
         .Cloned(nid) => return .Some(nid),
         .Unseen => (),
     }
     cache.slots[slot] = .Keep
-    let res: Option<ExprId> = match q.exprs[e.raw].kind {
+    let res = match q.exprs[e.raw].kind {
         .Between(x) => {
             let nid: ExprId = push_cloned_expr(mut q, e, ExprKind.Between(x))
             set_cond_hint(mut q, nid, mode)
             .Some(nid)
         }
-        .SetTest(st) if st.id.to_u64() < q.sets.len() && (st.kind is .RowListBetween(_) | .RowSubBetween(_)) => {
-            let nid: u32 = q.sets.len().to_u32()
+        .SetTest(st) if st.id.to_u64() < q.sets.len() && (st.kind is .RowListBetween | .RowSubBetween) => {
+            let nid = q.sets.len().to_u32()
             let cloned = clone_between_membership(q.sets[st.id], mode)
             q.sets.push(move cloned)
-            .Some(push_cloned_expr(mut q, e, ExprKind.SetTest(SetTest { probe: st.probe, id: nid, kind: st.kind })))
+            .Some(push_cloned_expr(mut q, e, .SetTest(SetTest { probe: st.probe, id: nid, kind: st.kind })))
         }
         .Not(x) => {
             let flipped: BetweenMode = if mode is .CondTrue { .CondFalse } else { .CondTrue }
             match clone_cond_alias(mut q, x, flipped, false, depth + 1, mut cache) {
-                .Some(nx) => .Some(push_cloned_expr(mut q, e, ExprKind.Not(nx))),
+                .Some(nx) => .Some(push_cloned_expr(mut q, e, .Not(nx))),
                 .None => .None,
             }
         }
         .And(a, b) => {
-            let na: Option<ExprId> = clone_cond_alias(mut q, a, mode, allow_collate, depth + 1, mut cache)
-            let nb: Option<ExprId> = clone_cond_alias(mut q, b, mode, allow_collate, depth + 1, mut cache)
-            let nid: ExprId = push_cloned_expr(mut q, e, .And(na ?? a, nb ?? b))
+            let na = clone_cond_alias(mut q, a, mode, allow_collate, depth + 1, mut cache)
+            let nb = clone_cond_alias(mut q, b, mode, allow_collate, depth + 1, mut cache)
+            let nid = push_cloned_expr(mut q, e, .And(na ?? a, nb ?? b))
             set_cond_hint(mut q, nid, mode)
             .Some(nid)
         }
         .Or(a, b) => {
-            let na: Option<ExprId> = clone_cond_alias(mut q, a, mode, false, depth + 1, mut cache)
-            let nb: Option<ExprId> = clone_cond_alias(mut q, b, mode, false, depth + 1, mut cache)
-            let nid: ExprId = push_cloned_expr(mut q, e, .Or(na ?? a, nb ?? b))
+            let na = clone_cond_alias(mut q, a, mode, false, depth + 1, mut cache)
+            let nb = clone_cond_alias(mut q, b, mode, false, depth + 1, mut cache)
+            let nid = push_cloned_expr(mut q, e, .Or(na ?? a, nb ?? b))
             set_cond_hint(mut q, nid, mode)
             .Some(nid)
         }
@@ -1136,7 +1136,7 @@ priv fn clone_cond_alias(mut q: Query, e: ExprId, mode: BetweenMode, allow_colla
             if expr_truth_literal(q, x.rhs) is .Some(want) {
                 let target: BetweenMode = if want { .CondTrue } else { .CondFalse }
                 match clone_cond_alias(mut q, x.lhs, target, false, depth + 1, mut cache) {
-                    .Some(nl) => .Some(push_cloned_expr(mut q, e, ExprKind.Bin(ExprBin { op: x.op, lhs: nl, rhs: x.rhs }))),
+                    .Some(nl) => .Some(push_cloned_expr(mut q, e, .Bin(ExprBin { op: x.op, lhs: nl, rhs: x.rhs }))),
                     .None => .None,
                 }
             } else {
@@ -1160,7 +1160,7 @@ priv fn mark_cond_expr(mut q: Query, e: ExprId, mode: BetweenMode, allow_collate
     if depth >= MAX_EXPR_DEPTH { return }
     if !allow_collate && q.exprs[e.raw].collate is .Some { return }
     match q.exprs[e.raw].kind {
-        .Between(_) => set_cond_hint(mut q, e, mode),
+        .Between => set_cond_hint(mut q, e, mode),
         .Not(x) => {
             let flipped: BetweenMode = if mode is .CondTrue { .CondFalse } else { .CondTrue }
             mark_cond_expr(mut q, x, flipped, false, depth + 1, mut cache)
@@ -1199,7 +1199,7 @@ priv fn mark_cond_expr(mut q: Query, e: ExprId, mode: BetweenMode, allow_collate
 }
 
 priv fn mark_between_cond(mut q: Query) {
-    let orig_len: u64 = q.exprs.len()
+    let orig_len = q.exprs.len()
     let cache = CondCloneCache { orig_len }
     let filter_collate: bool = q.cols.len() > 0 || q.sources.len() > 0
     if q.filter is .Some(e) { mark_cond_expr(mut q, e, .CondTrue, filter_collate, 0, mut cache) }

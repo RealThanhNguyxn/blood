@@ -3370,8 +3370,8 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert (try db.query("SELECT id, (flag = 1 AND abs(v) > 0) COLLATE binary AS c FROM t WHERE c OR id = 1")) is .Err(.IntegerOverflow)
         assert tp_rows(mut db, "SELECT id, (flag = 1 AND 0) AS c FROM t GROUP BY id HAVING c IS NOT TRUE ORDER BY id") == "1,0;2,0;3,0"
         // Repeated conditional alias references reuse cached clones instead of expanding quadratically.
-        let and_tree: str = "flag"
-        let or_tree: str = "c"
+        let and_tree = "flag"
+        let or_tree = "c"
         for _ in 0..7 {
             and_tree = "($and_tree AND $and_tree)"
             or_tree = "($or_tree OR $or_tree)"
@@ -3403,7 +3403,7 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert tp_rows(mut db, "SELECT id FROM t ORDER BY id") == "1;2;30"
         assert tp_exec_err(mut db, "DELETE FROM t WHERE flag = 1 AND abs(v) > 0;") == "OK"
         assert tp_rows(mut db, "SELECT id FROM t ORDER BY id") == "1;2"
-        // Matching true guard still raises the RHS error on all paths.
+        // Matching true guard still raises the RHS error on the query, subquery, and prepared paths.
         assert tp_exec_err(mut db, "INSERT INTO t VALUES (4, 1, -9223372036854775808); INSERT INTO o VALUES (4);") == "OK"
         assert (try db.query("SELECT id FROM t WHERE flag = 1 AND abs(v) > 0")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT (SELECT v FROM t WHERE t.id = o.id AND flag = 1 AND abs(v) > 0) FROM o WHERE id = 4")) is .Err(.IntegerOverflow)

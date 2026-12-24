@@ -436,11 +436,7 @@ priv fn rebuild_and(mut q: Query, e: ExprId, a: ExprId, b: ExprId, left: Option<
     let .Some(x) = left else { return right }
     let .Some(y) = right else { return left }
     if x == a && y == b { return .Some(e) }
-    let facts = q.facts[e.raw]
-    let hint = q.exprs[e.raw].hint
-    q.exprs.push(ExprNode { kind: .And(x, y), hint })
-    q.facts.push(facts)
-    .Some(expr_id(q.exprs.len() - 1))
+    .Some(push_cloned_expr(mut q, e, .And(x, y)))
 }
 
 /// Drop every `exact_rowid_bound` conjunct: the derived range enforces each
