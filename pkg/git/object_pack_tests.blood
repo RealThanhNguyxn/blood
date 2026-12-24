@@ -6,25 +6,45 @@ namespace git
 // Delta pack fixture helpers
 // ---------------------------------------------------------------------------------------------
 
-priv fn push_delta_varint(mut out: Vec<u8>, value: u64) {
-    let v = value
-    while true {
-        let b = (v & 0x7Fu64).to_u8()
-        v >>= 7u64
-        if v == 0u64 {
-            out.push(b)
-            break
-        }
-        out.push(b | 0x80u8)
+priv fn store_too_large_size(mut store: git.object.Store, oid: Oid) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        let _ = store.read(oid)?
+        .None
+    } catch {
+        Error.ObjectTooLarge { size } => .Some(size),
+        _ => ?,
     }
 }
 
-/// Delta stream copying `copy_len` bytes from offset 0 of a `base_len` base (`copy_len <= 255`).
+priv fn pack_too_large_size(mut ps: git.pack.Set, oid: Oid) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        let _ = ps.read(oid)?
+        .None
+    } catch {
+        Error.ObjectTooLarge { size } => .Some(size),
+        _ => ?,
+    }
+}
+
+priv fn push_delta_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    loop {
+        let b = (v & 0x7F).to_u8()
+        v >>= 7
+        if v == 0 {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80)
+    }
+}
+
+/// Delta stream copying `copy_len` bytes from offset 0 of a `base_len` base (`copy_len` in `1..=255`).
 priv fn make_copy_delta(base_len: u64, copy_len: u64) -> Vec<u8> {
     let d: Vec<u8> = []
     push_delta_varint(mut d, base_len)
     push_delta_varint(mut d, copy_len)
-    d.push(0x90u8)
+    d.push(0x90)
     d.push(copy_len.to_u8())
     d
 }
@@ -40,47 +60,38 @@ priv fn make_insert_delta(base_len: u64, payload: [u8]) -> Vec<u8> {
 }
 
 /// Builds a zlib-compressed base blob and one OFS_DELTA entry with a synthetic `.idx`.
+/// The compressed base fits a single-byte `OFS_DELTA` offset (`off1 - off0 < 128`).
 priv fn build_delta_pack(
     oid_base: Oid, oid_delta: Oid, base_bytes: [u8], delta: [u8],
-) -> (Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>) needs { std.test.Asserts } {
     let p: Vec<u8> = []
-    p.push('P'); p.push('A'); p.push('C'); p.push('K')
-    push_be32_t(mut p, 2u32)
-    push_be32_t(mut p, 2u32)
+    p.push_bytes(b"PACK")
+    push_be32_t(mut p, 2)
+    push_be32_t(mut p, 2)
     let off0 = p.len()
-    push_pack_entry_hdr(mut p, 3u8, base_bytes.len())
+    push_pack_entry_hdr(mut p, 3, base_bytes.len())
     let base_z = std.compress.deflate.deflate_zlib(base_bytes)
     p.push_bytes(base_z.view_of())
     let off1 = p.len()
-    push_pack_entry_hdr(mut p, 6u8, delta.len())
+    push_pack_entry_hdr(mut p, 6, delta.len())
+    assert off1 - off0 < 128
     p.push((off1 - off0).to_u8())
     let delta_z = std.compress.deflate.deflate_zlib(delta)
     p.push_bytes(delta_z.view_of())
-    let psum: [u8; 20] = std.crypto.sha1(p.view_of())
-    for b in psum { p.push(b) }
+    let psum = std.crypto.sha1(p.view_of())
+    p.push_bytes(psum)
     (build_test_idx([oid_base, oid_delta], [off0, off1]), p)
 }
 
-priv fn sha1_oid(first: u8, second: u8, third: u8) -> Oid {
-    let raw = [0u8; 20]
-    raw[0] = first
-    raw[1] = second
-    raw[2] = third
-    Oid.from_sha1(raw)
-}
-
-// ---------------------------------------------------------------------------------------------
-// 1. Store.max_object_bytes bounds and alternates NUL handling
-// ---------------------------------------------------------------------------------------------
-
 test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-objpack-max")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-objpack-max")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let repo_dir = std.path.join(tmp.path(), "repo")
+        let flavor = std.path.host_flavor()
+        let repo_dir = std.path.join_in(flavor, tmp.path(), "repo")
         let base_text = ""
-        for i in 0u64..80u64 {
-            base_text = "${base_text}line ${i}: packed object bounds test payload 0123456789abcdef\n"
+        for i in 0..80 {
+            base_text.push("line ${i}: packed object bounds test payload 0123456789abcdef\n")
         }
         let delta_text = "${base_text}additional line making the modified blob distinct\n"
         std.sys.Fs.make_dir_all(repo_dir)?
@@ -94,8 +105,8 @@ test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs
         let _ = git_ok(repo_dir, ["repack", "-adf", "--depth=10", "--window=10", "-q"])?
         let _ = git_ok(repo_dir, ["prune-packed", "-q"])?
         let loose_text = ""
-        for i in 0u64..30u64 {
-            loose_text = "${loose_text}loose object payload line ${i}\n"
+        for i in 0..30 {
+            loose_text.push("loose object payload line ${i}\n")
         }
         write_rel(repo_dir, "loose.txt", loose_text)?
         let base_oid = Oid.parse(trim_nl(git_ok(repo_dir, ["rev-parse", "HEAD~1:data.txt"])?.stdout))?
@@ -106,53 +117,38 @@ test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs
         let entries = std.sys.Fs.list(repo.packs_dir())?
         let idx_path = ""
         for de in entries {
-            if idx_path.len() == 0u64 && de.kind is .File && std.text.ends_with(de.name, ".idx") {
-                idx_path = std.path.join(repo.packs_dir(), de.name)
+            if de.kind is .File && de.name.ends_with(".idx") {
+                idx_path = std.path.join_in(flavor, repo.packs_dir(), de.name)
+                break
             }
         }
-        assert idx_path.len() > 0u64
+        assert idx_path.len() > 0
         let verify = git_ok(repo_dir, ["verify-pack", "-v", idx_path])?.stdout
         let base_hex = base_oid.to_hex()
         let delta_hex = delta_oid.to_hex()
-        let base_is_delta_base = std.text.contains(verify, " 1 ${base_hex}")
-        assert base_is_delta_base || std.text.contains(verify, " 1 ${delta_hex}")
+        let base_is_delta_base = verify.contains(" 1 ${base_hex}")
+        assert base_is_delta_base || verify.contains(" 1 ${delta_hex}")
         let delta_obj_oid = if base_is_delta_base { delta_oid } else { base_oid }
         let plain_obj_oid = if base_is_delta_base { base_oid } else { delta_oid }
 
-        let fresh: git.object.Store = git.object.Store.open(repo)?
+        let fresh = git.object.Store.open(repo)?
         fresh.max_object_bytes = 100
-        let packed_failed = try {
-            let _ = fresh.read(base_oid)?; false
-        } catch {
-            Error.ObjectTooLarge { .. } => true,
-            _ => ?,
-        }
-        assert packed_failed
-        let delta_failed = try {
-            let _ = fresh.read(delta_oid)?; false
-        } catch {
-            Error.ObjectTooLarge { .. } => true,
-            _ => ?,
-        }
-        assert delta_failed
-        let loose_failed = try {
-            let _ = fresh.read(loose_oid)?; false
-        } catch {
-            Error.ObjectTooLarge { .. } => true,
-            _ => ?,
-        }
-        assert loose_failed
+        assert store_too_large_size(mut fresh, base_oid)?.unwrap_or(0) > 100
+        assert store_too_large_size(mut fresh, delta_oid)?.unwrap_or(0) > 100
+        // parse_loose_with_scratch reports max_bytes when inflation exceeds max_bytes + 64.
+        assert store_too_large_size(mut fresh, loose_oid)?.unwrap_or(0) == 100
         let plain_hdr = fresh.read_header(plain_obj_oid)?
         assert plain_hdr.kind is .Blob && plain_hdr.size > 100
         let loose_hdr = fresh.read_header(loose_oid)?
         assert loose_hdr.kind is .Blob && loose_hdr.size > 100
-        let delta_hdr_failed = try {
-            let _ = fresh.read_header(delta_obj_oid)?; false
+        let delta_hdr_size: Option<u64> = try {
+            let _ = fresh.read_header(delta_obj_oid)?
+            .None
         } catch {
-            Error.ObjectTooLarge { .. } => true,
+            Error.ObjectTooLarge { size } => .Some(size),
             _ => ?,
         }
-        assert delta_hdr_failed
+        assert delta_hdr_size.unwrap_or(0) > 100
         fresh.max_object_bytes = 10_000
         assert fresh.read(base_oid)?.data.len() > 100
         assert fresh.read(delta_oid)?.data.len() > 100
@@ -160,25 +156,22 @@ test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs
         let raised_hdr = fresh.read_header(delta_obj_oid)?
         assert raised_hdr.kind is .Blob && raised_hdr.size > 100
 
-        let warm: git.object.Store = git.object.Store.open(repo)?
+        let warm = git.object.Store.open(repo)?
         assert warm.read(base_oid)?.data.len() > 100
         assert warm.read(delta_oid)?.data.len() > 100
         assert warm.read(loose_oid)?.data.len() > 100
         warm.max_object_bytes = 100
-        let cached_blob_failed = try {
-            let _ = warm.read(base_oid)?; false
+        assert warm.max_object_bytes == 100
+        assert store_too_large_size(mut warm, base_oid)?.unwrap_or(0) > 100
+        assert store_too_large_size(mut warm, delta_oid)?.unwrap_or(0) > 100
+        let warm_hdr_size: Option<u64> = try {
+            let _ = warm.read_header(delta_obj_oid)?
+            .None
         } catch {
-            Error.ObjectTooLarge { size } => size > 100,
+            Error.ObjectTooLarge { size } => .Some(size),
             _ => ?,
         }
-        assert cached_blob_failed
-        let cached_delta_failed = try {
-            let _ = warm.read(delta_oid)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size > 100,
-            _ => ?,
-        }
-        assert cached_delta_failed
+        assert warm_hdr_size.unwrap_or(0) > 100
         warm.max_object_bytes = 10_000
         assert warm.read(base_oid)?.data.len() > 100
         assert warm.read(delta_oid)?.data.len() > 100
@@ -190,56 +183,26 @@ test "Set.read_at rechecks max_object_bytes on cached blobs, delta bases, and de
     provide { std.sys.SystemFs } {
         let base_a = Vec.filled(300, 0x61)
         let delta_a = make_copy_delta(300, 100)
-        let oid_base_a = sha1_oid(0x11, 0x01, 0x01)
-        let oid_delta_a = sha1_oid(0x22, 0x02, 0x02)
+        let oid_base_a = Oid.from_sha1([0x11u8; 20])
+        let oid_delta_a = Oid.from_sha1([0x22u8; 20])
         let (idx_a, pack_a) = build_delta_pack(oid_base_a, oid_delta_a, base_a.view_of(), delta_a.view_of())
-        let ps: git.pack.Set = git.pack.Set.empty(.Sha1)
+        let ps = git.pack.Set.empty(.Sha1)
         ps.add_memory(idx_a.view_of(), pack_a.view_of())?
         assert ps.read(oid_base_a)?.data.len() == 300
 
         // The cached 300-byte base rejects both itself and a cold delta resolving through it.
         ps.max_object_bytes = 150
-        let cached_base_failed = try {
-            let _ = ps.read(oid_base_a)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 300,
-            _ => ?,
-        }
-        assert cached_base_failed
-        let delta_via_cached_base_failed = try {
-            let _ = ps.read(oid_delta_a)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 300,
-            _ => ?,
-        }
-        assert delta_via_cached_base_failed
+        assert pack_too_large_size(mut ps, oid_base_a)?.unwrap_or(0) == 300
+        assert pack_too_large_size(mut ps, oid_delta_a)?.unwrap_or(0) == 300
 
         // Warm the small delta result: its cached dependency stays 300 for the larger base.
         ps.max_object_bytes = 500
         assert ps.read(oid_delta_a)?.data.len() == 100
         ps.max_object_bytes = 150
-        let cached_delta_base_failed = try {
-            let _ = ps.read(oid_delta_a)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 300,
-            _ => ?,
-        }
-        assert cached_delta_base_failed
+        assert pack_too_large_size(mut ps, oid_delta_a)?.unwrap_or(0) == 300
         ps.max_object_bytes = 50
-        let cached_delta_result_failed = try {
-            let _ = ps.read(oid_delta_a)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 100,
-            _ => ?,
-        }
-        assert cached_delta_result_failed
-        let lowered_base_failed = try {
-            let _ = ps.read(oid_base_a)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 300,
-            _ => ?,
-        }
-        assert lowered_base_failed
+        assert pack_too_large_size(mut ps, oid_delta_a)?.unwrap_or(0) == 100
+        assert pack_too_large_size(mut ps, oid_base_a)?.unwrap_or(0) == 300
         ps.max_object_bytes = 500
         assert ps.read(oid_base_a)?.data.len() == 300
         assert ps.read(oid_delta_a)?.data.len() == 100
@@ -249,70 +212,72 @@ test "Set.read_at rechecks max_object_bytes on cached blobs, delta bases, and de
         let payload_b = Vec.filled(100, 0x63)
         let delta_b = make_insert_delta(20, payload_b.view_of())
         assert delta_b.len() == 103
-        let oid_base_b = sha1_oid(0x33, 0x03, 0x03)
-        let oid_delta_b = sha1_oid(0x44, 0x04, 0x04)
+        let oid_base_b = Oid.from_sha1([0x33u8; 20])
+        let oid_delta_b = Oid.from_sha1([0x44u8; 20])
         let (idx_b, pack_b) = build_delta_pack(oid_base_b, oid_delta_b, base_b.view_of(), delta_b.view_of())
         ps.add_memory(idx_b.view_of(), pack_b.view_of())?
         assert ps.read(oid_base_b)?.data.len() == 20
         assert ps.read(oid_delta_b)?.data.len() == 100
         ps.max_object_bytes = 102
-        let cached_body_failed = try {
-            let _ = ps.read(oid_delta_b)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 103,
-            _ => ?,
-        }
-        assert cached_body_failed
+        assert pack_too_large_size(mut ps, oid_delta_b)?.unwrap_or(0) == 103
         assert ps.read(oid_base_b)?.data.len() == 20
         ps.max_object_bytes = 500
         assert ps.read(oid_base_b)?.data.len() == 20
         assert ps.read(oid_delta_b)?.data.len() == 100
         assert ps.read(oid_delta_a)?.data.len() == 100
 
-        let cold_b: git.pack.Set = git.pack.Set.empty(.Sha1)
+        let cold_b = git.pack.Set.empty(.Sha1)
         cold_b.add_memory(idx_b.view_of(), pack_b.view_of())?
         cold_b.max_object_bytes = 102
-        let cold_body_failed = try {
-            let _ = cold_b.read(oid_delta_b)?; false
-        } catch {
-            Error.ObjectTooLarge { size } => size == 103,
-            _ => ?,
-        }
-        assert cold_body_failed
+        assert pack_too_large_size(mut cold_b, oid_delta_b)?.unwrap_or(0) == 103
     }
 }
 
 test "Store.open skips alternate lines containing embedded NUL bytes" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-objpack-altnul")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-objpack-altnul")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let reader = std.path.join(tmp.path(), "reader")
-        let primary = std.path.join(reader, "objects")
-        let alt = std.path.join(tmp.path(), "alt/objects")
+        let flavor = std.path.host_flavor()
+        let reader = std.path.join_in(flavor, tmp.path(), "reader")
+        let primary = std.path.join_in(flavor, reader, "objects")
+        let alt = std.path.join_in(flavor, std.path.join_in(flavor, tmp.path(), "alt"), "objects")
+        let decoy = std.path.join_in(flavor, std.path.join_in(flavor, tmp.path(), "decoy"), "objects")
         let alt_oid = write_test_loose_object(alt, .Blob, b"alternate payload")?
-        let alt_info = std.path.join(primary, "info")
+        let decoy_oid = write_test_loose_object(decoy, .Blob, b"decoy payload")?
+        let alt_info = std.path.join_in(flavor, primary, "info")
         std.sys.Fs.make_dir_all(alt_info)?
         let raw = std.bytes.of_str("# comment\nbad")
-        raw.push(0u8)
-        raw.push_str("alt\n../../alt/objects\n")
-        std.sys.Fs.write(std.path.join(alt_info, "alternates"), raw)?
+        raw.push(0)
+        raw.push_str("alt\r\n../../decoy/objects")
+        raw.push(0)
+        raw.push_str("ignored\n../../alt/objects\n")
+        std.sys.Fs.write(std.path.join_in(flavor, alt_info, "alternates"), raw)?
         let repo = Repo {
             root: "",
-            git_dir: std.path.join(tmp.path(), "reader"),
-            common_dir: std.path.join(tmp.path(), "reader"),
+            git_dir: reader.clone(),
+            common_dir: move reader,
             prefix: "",
             bare: true,
         }
-        let store: git.object.Store = git.object.Store.open(repo)?
+        let store = git.object.Store.open(repo)?
         let blob = store.read(alt_oid)?
         assert blob.kind is .Blob
-        assert std.bytes.eq(blob.data.view_of(), b"alternate payload")
-        let missing = try {
-            let _ = store.read(Oid.zero(.Sha1))?; false
+        assert blob.data.view_of().eq(b"alternate payload")
+        let decoy_not_found = try {
+            let _ = store.read(decoy_oid)?
+            false
         } catch {
             Error.ObjectNotFound => true,
             _ => ?,
         }
-        assert missing
+        assert decoy_not_found
+        let zero_not_found = try {
+            let _ = store.read(Oid.zero(.Sha1))?
+            false
+        } catch {
+            Error.ObjectNotFound => true,
+            _ => ?,
+        }
+        assert zero_not_found
     }
 }

@@ -870,7 +870,7 @@ priv fn Set.cache_put(mut ps: Set, pack_idx: u64, offset: u64, kind: git.ObjectK
         offset: offset,
         kind: kind,
         data: cached,
-        max_dependency_bytes: max_dependency_bytes,
+        max_dependency_bytes,
     }
 }
 
@@ -884,7 +884,7 @@ priv fn Set.read_at(
     let cur_pack: u64 = start_pack
     let cur_off: u64 = start_offset
     let base: RawObject = RawObject { kind: git.ObjectKind.Blob, data: [] }
-    let base_max_dependency = 0u64
+    let base_max_dependency: u64 = 0
     while true {
         if chain.len() > ps.max_delta_depth { fail git.Error.DeltaDepthExceeded }
         for step in chain {
@@ -951,8 +951,8 @@ pub fn Set.read(mut ps: Set, oid: git.Oid) -> RawObject needs { std.sys.Fs } fai
 /// Reads the `(kind, uncompressed_size)` header of a packed object without inflating its full
 /// payload when it is a non-delta object; for delta objects, resolves the object via `read` and
 /// therefore honors `ps.max_object_bytes` on the result, delta bodies, and any delta base. A
-/// non-delta header returns `(kind, hdr.size)` without checking `max_object_bytes` (matching
-/// loose header probing).
+/// non-delta header returns `(kind, uncompressed_size)` without checking `max_object_bytes`
+/// (matching loose header probing).
 pub fn Set.read_header(mut ps: Set, oid: git.Oid) -> (git.ObjectKind, u64) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let .Some((pack_idx, offset)) = ps.locate(oid) else { fail git.Error.ObjectNotFound }
     let hdr: EntryHeader = ps.read_entry_header(pack_idx, offset)?
