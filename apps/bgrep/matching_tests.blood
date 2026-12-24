@@ -245,6 +245,15 @@ test "an inline (?i) keeps the case-sensitive prefilter out of the way" {
     assert got.lines[0].number == 1
 }
 
+test "folding a class set operation does not narrow the lead hint" {
+    // `[ab&&Ab]` folds each operand first, so it matches all four; the unfolded lead is `b`.
+    let all: str = "a.txt:1:a\na.txt:2:A\na.txt:3:b\na.txt:4:B\n"
+    assert whole_out("a\nA\nb\nB\n", argv_opts(["-i", "[ab&&Ab]"])?)? == all
+    assert whole_out("a\nA\nb\nB\n", argv_opts(["(?i)[ab&&Ab]"])?)? == all
+    assert whole_out("a\nA\nb\nB\n", argv_opts(["-i", "--crlf", "[ab&&Ab]"])?)? == all
+    assert whole_out("a\nA\nb\nB\n", argv_opts(["-i", "--crlf", "[ab]"])?)? == all
+}
+
 test "invert matches every line the pattern does not" {
     let data: Vec<u8> = text("foo\nbar\n\nbaz")
     let needle: Vec<u8> = text("foo")
