@@ -1196,6 +1196,130 @@ test "checks signed area before collinear stripping on retraced curved contours"
     }
 }
 
+test "flattens reversed quadratic and cubic curves symmetrically to zero ink" {
+    // At 1,000 upem, 16 ppem, phase 0, p0.x - 2*c.x + p2.x for x = [15, 71, 152] rounds just below
+    // 0.4 forward (1 Wang step) and just above 0.4 reversed (2 Wang steps) without canonical order.
+    let glyphs: Vec<Vec<u8>> = []
+    glyphs.push(simple_glyph([15, 71, 152, 71], [0, -500, -1000, -500], [1, 0, 1, 0]))
+    // Multi-step non-dyadic retraced quadratic and a self-retracing p0 == p2 quadratic loop.
+    glyphs.push(simple_glyph([15, 400, 152, 400], [0, -500, -1000, -500], [1, 0, 1, 0]))
+    glyphs.push(simple_glyph([15, 500], [0, -500], [1, 0]))
+    glyphs.push(rect_glyph(0, 0, 1000, 1000))
+    // Pair the threshold quadratic with a disjoint square at x = 2000 (32 px) so pass 2 runs.
+    let paired = comp_header()
+    push_comp_xy(mut paired, COMP_MORE, 0, 0, 0, .Byte)
+    push_comp_xy(mut paired, 0, 3, 2000, 0, .Word)
+    glyphs.push(paired.into_vec())
+    let square = comp_header()
+    push_comp_xy(mut square, 0, 3, 2000, 0, .Word)
+    glyphs.push(square.into_vec())
+
+    let raw_bytes = font_from_glyphs(glyphs, 1000)
+    let face = Face.from_bytes(raw_bytes.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let square_out: Vec<u8> = []
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+    let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
+    let empty_ids: [u16; 3] = [0, 1, 2]
+    for mode in modes {
+        let options = Rasterizer.Options { pixels_per_em: 16.0, mode }
+        for glyph_index in empty_ids {
+            out.clear()
+            out.push_bytes(SENTINEL[0..5])
+            let placed = rasterizer.rasterize_into(
+                face, GlyphId.from_u16(glyph_index), options, mut out,
+            )?
+            assert placed == zero
+            assert out.is_empty()
+        }
+        let _ = rasterizer.rasterize_into(face, GlyphId.from_u16(5), options, mut square_out)?
+        let square_ink = ink_sum(square_out.view_of())
+        assert square_ink > 0
+        let _ = rasterizer.rasterize_into(face, GlyphId.from_u16(4), options, mut out)?
+        assert ink_sum(out.view_of()) == square_ink
+    }
+
+    // Cubic Wang threshold: at 1,500 upem, 10 ppem, x = [1, 1, 21, 41] gives |d0| * 7.5 =
+    // 1.0000000000000002 forward (2 steps) vs 1.0 reversed (1 step) without canonical order.
+    let radii: [(f64, f64); 2] = [(0.0, 0.0), (0.11, 0.08)]
+    for (rx, ry) in radii {
+        reset_flatten_sink(mut rasterizer.sink, 10.0, 1500.0, 0)
+        OutlineSink.move_to(mut rasterizer.sink, 1.0, 0.0)
+        OutlineSink.cubic_to(mut rasterizer.sink, 1.0, -300.0, 21.0, -600.0, 41.0, -900.0)
+        let forward_steps = rasterizer.sink.segment_count
+        OutlineSink.cubic_to(mut rasterizer.sink, 21.0, -600.0, 1.0, -300.0, 1.0, 0.0)
+        assert rasterizer.sink.segment_count == forward_steps * 2
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let placed = rasterize_collected_into(mut rasterizer, rx, ry, mut out)?
+        assert placed == zero
+        assert out.is_empty()
+
+        // Closed cubic loop with p0 == p3 and c1 != c2 (tie-broken on c1 vs c2), reversed.
+        reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
+        OutlineSink.move_to(mut rasterizer.sink, 0.3, 0.1)
+        OutlineSink.cubic_to(mut rasterizer.sink, 5.7, -3.2, 2.1, -8.9, 0.3, 0.1)
+        let loop_steps = rasterizer.sink.segment_count
+        assert loop_steps >= 4
+        OutlineSink.cubic_to(mut rasterizer.sink, 2.1, -8.9, 5.7, -3.2, 0.3, 0.1)
+        assert rasterizer.sink.segment_count == loop_steps * 2
+        let loop_len = rasterizer.sink.vertices.len()
+        let pair_index: u64 = 0
+        while pair_index < loop_len / 2 {
+            let left = rasterizer.sink.vertices[pair_index]
+            let right = rasterizer.sink.vertices[loop_len - 1 - pair_index]
+            assert left.x == right.x
+            assert left.y == right.y
+            pair_index += 1
+        }
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let loop_placed = rasterize_collected_into(mut rasterizer, rx, ry, mut out)?
+        assert loop_placed == zero
+        assert out.is_empty()
+
+        // Symmetric closed cubic loop (p0 == p3 and c1 == c2) folds t with 1 - t bit-for-bit.
+        reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
+        OutlineSink.move_to(mut rasterizer.sink, 0.3, 0.1)
+        OutlineSink.cubic_to(mut rasterizer.sink, 5.7, -3.2, 5.7, -3.2, 0.3, 0.1)
+        let sym_len = rasterizer.sink.vertices.len()
+        assert sym_len >= 5
+        let sym_index: u64 = 0
+        while sym_index < sym_len / 2 {
+            let left = rasterizer.sink.vertices[sym_index]
+            let right = rasterizer.sink.vertices[sym_len - 1 - sym_index]
+            assert left.x == right.x
+            assert left.y == right.y
+            sym_index += 1
+        }
+        let sym_placed = rasterize_collected_into(mut rasterizer, rx, ry, mut out)?
+        assert sym_placed == zero
+        assert out.is_empty()
+    }
+
+    // Collinearity check agrees across reversal and start-vertex rotation for a sub-tolerance band.
+    let half_band = COLLINEAR_MIN_TOLERANCE * 0.9
+    let band_forward: [Point2; 6] = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 0.1, y: half_band },
+        Point2 { x: 9.9, y: half_band },
+        Point2 { x: 10.0, y: 0.0 },
+        Point2 { x: 9.9, y: -half_band },
+        Point2 { x: 0.1, y: -half_band },
+    ]
+    let band_rotated_reverse: [Point2; 6] = [
+        Point2 { x: 0.1, y: half_band },
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 0.1, y: -half_band },
+        Point2 { x: 9.9, y: -half_band },
+        Point2 { x: 10.0, y: 0.0 },
+        Point2 { x: 9.9, y: half_band },
+    ]
+    assert non_collinear_tolerance(band_forward[0..6]) is .None
+    assert non_collinear_tolerance(band_rotated_reverse[0..6]) is .None
+}
+
 test "rejects repeated collinear contours and cancels retraced edges in crisp mode" {
     let empty_tail: [i16] = []
     let glyphs: Vec<Vec<u8>> = []

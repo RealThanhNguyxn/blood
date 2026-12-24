@@ -361,6 +361,28 @@ priv fn wang_steps(m2: f64, coeff: f64, remaining: u32) -> Option<u32> {
     .Some(nf.to_u32())
 }
 
+@derive(Copy)
+priv enum CurveOrder {
+    Forward,
+    Reverse,
+    Symmetric,
+}
+
+/// Strict lexicographic order on finite `Point2` values (`map_point` normalizes `-0.0` to `+0.0`).
+@inline
+priv fn point_less(a: Point2, b: Point2) -> bool {
+    a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+@inline
+priv fn sample_index(index: u32, steps: u32, order: CurveOrder) -> u32 {
+    match order {
+        .Forward => index,
+        .Reverse => steps - index,
+        .Symmetric => if index <= steps - index { index } else { steps - index },
+    }
+}
+
 @inline
 priv fn lerp_point(a: Point2, b: Point2, t: f64) -> Point2 {
     Point2 { x: std.f64.lerp(a.x, b.x, t), y: std.f64.lerp(a.y, b.y, t) }
@@ -395,8 +417,17 @@ impl OutlineSink for FlattenSink {
         let .Some(c) = sink.map_point(cx, cy) else { return }
         let .Some(p2) = sink.map_point(x, y) else { return }
         let p0 = sink.current
-        let ddx = p0.x - 2.0 * c.x + p2.x
-        let ddy = p0.y - 2.0 * c.y + p2.y
+        // Canonicalize endpoint order so a reversed quadratic computes the exact same Wang step
+        // count and sampled vertices (in reverse order), and fold self-retracing p0 == p2 loops.
+        let (start, end, order) = if point_less(p0, p2) {
+            (p0, p2, CurveOrder.Forward)
+        } else if point_less(p2, p0) {
+            (p2, p0, CurveOrder.Reverse)
+        } else {
+            (p0, p2, CurveOrder.Symmetric)
+        }
+        let ddx = start.x - 2.0 * c.x + end.x
+        let ddy = start.y - 2.0 * c.y + end.y
         let remaining = MAX_SEGMENTS - sink.segment_count
         let .Some(steps) = wang_steps(ddx * ddx + ddy * ddy, WANG_QUAD_COEFF, remaining) else {
             sink.error = .Some(Error { kind: .LimitExceeded, at: 0 })
@@ -411,9 +442,9 @@ impl OutlineSink for FlattenSink {
         let step_count = steps.to_f64()
         let i: u32 = 1
         while i < steps {
-            let t = i.to_f64() / step_count
-            let q0 = lerp_point(p0, c, t)
-            let q1 = lerp_point(c, p2, t)
+            let t = sample_index(i, steps, order).to_f64() / step_count
+            let q0 = lerp_point(start, c, t)
+            let q1 = lerp_point(c, end, t)
             sink.push_step(lerp_point(q0, q1, t))
             i += 1
         }
@@ -436,10 +467,23 @@ impl OutlineSink for FlattenSink {
         let .Some(c2) = sink.map_point(c2x, c2y) else { return }
         let .Some(p3) = sink.map_point(x, y) else { return }
         let p0 = sink.current
-        let d0x = p0.x - 2.0 * c1.x + c2.x
-        let d0y = p0.y - 2.0 * c1.y + c2.y
-        let d1x = c1.x - 2.0 * c2.x + p3.x
-        let d1y = c1.y - 2.0 * c2.y + p3.y
+        // Canonicalize control-point order (breaking p0 == p3 ties on c1 vs c2) so a reversed cubic
+        // computes the exact same Wang step count and sampled vertices in reverse order.
+        let (start, first, second, end, order) = if point_less(p0, p3) {
+            (p0, c1, c2, p3, CurveOrder.Forward)
+        } else if point_less(p3, p0) {
+            (p3, c2, c1, p0, CurveOrder.Reverse)
+        } else if point_less(c1, c2) {
+            (p0, c1, c2, p3, CurveOrder.Forward)
+        } else if point_less(c2, c1) {
+            (p3, c2, c1, p0, CurveOrder.Reverse)
+        } else {
+            (p0, c1, c2, p3, CurveOrder.Symmetric)
+        }
+        let d0x = start.x - 2.0 * first.x + second.x
+        let d0y = start.y - 2.0 * first.y + second.y
+        let d1x = first.x - 2.0 * second.x + end.x
+        let d1y = first.y - 2.0 * second.y + end.y
         let m2 = std.f64.maximum(d0x * d0x + d0y * d0y, d1x * d1x + d1y * d1y)
         let remaining = MAX_SEGMENTS - sink.segment_count
         let .Some(steps) = wang_steps(m2, WANG_CUBIC_COEFF, remaining) else {
@@ -455,10 +499,10 @@ impl OutlineSink for FlattenSink {
         let step_count = steps.to_f64()
         let i: u32 = 1
         while i < steps {
-            let t = i.to_f64() / step_count
-            let q0 = lerp_point(p0, c1, t)
-            let q1 = lerp_point(c1, c2, t)
-            let q2 = lerp_point(c2, p3, t)
+            let t = sample_index(i, steps, order).to_f64() / step_count
+            let q0 = lerp_point(start, first, t)
+            let q1 = lerp_point(first, second, t)
+            let q2 = lerp_point(second, end, t)
             let r0 = lerp_point(q0, q1, t)
             let r1 = lerp_point(q1, q2, t)
             sink.push_step(lerp_point(r0, r1, t))
@@ -564,35 +608,38 @@ priv fn ring_max_coord(ring: [Point2]) -> f64 {
 }
 
 /// Returns `true` when every vertex of a non-empty contour lies within `tolerance` px of the line
-/// through `ring[0]` and the vertex farthest from it.
+/// through its lexicographically smallest vertex and the vertex farthest from it (ties broken
+/// lexicographically), making the check invariant to contour reversal and start-vertex rotation.
 priv fn ring_is_collinear(ring: [Point2], tolerance: f64) -> bool {
-    let ox = ring[0].x
-    let oy = ring[0].y
+    let origin = ring[0]
+    for point in ring {
+        if point_less(point, origin) {
+            origin = point
+        }
+    }
+    let farthest = origin
     let fx: f64 = 0.0
     let fy: f64 = 0.0
     let max_dist_sq: f64 = 0.0
-    let i: u64 = 1
-    while i < ring.len() {
-        let dx = ring[i].x - ox
-        let dy = ring[i].y - oy
+    for point in ring {
+        let dx = point.x - origin.x
+        let dy = point.y - origin.y
         let dist_sq = dx * dx + dy * dy
-        if dist_sq > max_dist_sq {
+        if dist_sq > max_dist_sq || (dist_sq == max_dist_sq && point_less(point, farthest)) {
             max_dist_sq = dist_sq
+            farthest = point
             fx = dx
             fy = dy
         }
-        i += 1
     }
     let limit = tolerance * tolerance * max_dist_sq
-    i = 1
-    while i < ring.len() {
-        let dx = ring[i].x - ox
-        let dy = ring[i].y - oy
+    for point in ring {
+        let dx = point.x - origin.x
+        let dy = point.y - origin.y
         let cross = fx * dy - fy * dx
         if cross * cross > limit {
             return false
         }
-        i += 1
     }
     true
 }
@@ -711,8 +758,7 @@ priv fn strip_collinear_into(ring: [Point2], tolerance: f64, mut out: Vec<Point2
 }
 
 /// Returns the coordinate-scaled collinearity tolerance for a closed contour (`ring.len() >= 3`),
-/// or `.None` when every vertex lies within that tolerance of the line through `ring[0]` and its
-/// farthest vertex.
+/// or `.None` when `ring_is_collinear` rejects it.
 priv fn non_collinear_tolerance(ring: [Point2]) -> Option<f64> {
     let tolerance = collinear_tolerance(ring_max_coord(ring))
     if ring_is_collinear(ring, tolerance) {

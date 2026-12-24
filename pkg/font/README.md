@@ -86,12 +86,16 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   division, preserving exact integer pixel boundaries for every phase in `0..60`), and flattens
   quadratic and cubic `OutlineSink` curves with Wang's formula (`0.1` px tolerance) and
   bounds-preserving de Casteljau evaluation in `f64` Y-down pixel space (preserving subpixel phase,
-  constant axes, and flattening accuracy up to `MAX_OUTLINE_COORDINATE`). In both `.Crisp` and
-  `.Smoothed`, closed contours keep all non-identical consecutive points and skip collinear contours
-  (within a coordinate-scaled tolerance) unconditionally. Undilated paths (`.Crisp`, `>= 48` ppem,
-  zero-radius, the zero-total-area fallback, and per-contour zero-area rings) emit raw flattened
-  vertices directly with no lossy simplification, so exact retraces emit identical opposite edges
-  that cancel bit-for-bit in the Q24.40 `i64` accumulator. Surviving
+  constant axes, and flattening accuracy up to `MAX_OUTLINE_COORDINATE`). Both `quad_to` and
+  `cubic_to` canonicalize control-point order before computing Wang's step count and sampling (and
+  fold symmetric closed loops), so reversed curves emit identical step counts and reversed vertices
+  bit-for-bit. In both `.Crisp` and `.Smoothed`, closed contours keep all non-identical consecutive
+  points and skip collinear contours unconditionally (within a coordinate-scaled tolerance, anchored
+  at the lexicographically smallest vertex with ties broken lexicographically so reversal and
+  rotation agree). Undilated paths (`.Crisp`, `>= 48` ppem, zero-radius, the zero-total-area
+  fallback, and per-contour zero-area rings) emit raw flattened vertices directly with no lossy
+  simplification, so exact retraces emit identical opposite edges that cancel bit-for-bit in the
+  Q24.40 `i64` accumulator. Surviving
   segments are shifted by the integer bitmap origin and stay in `f64` (no narrowing to `f32`),
   accumulating signed trapezoidal area into a reusable Q24.40 signed `i64` fixed-point grid (exact,
   associative addition so opposite edges cancel bit-for-bit regardless of order or winding depth),
