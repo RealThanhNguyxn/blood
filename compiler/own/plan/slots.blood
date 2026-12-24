@@ -5,14 +5,27 @@ namespace blood.own;
 /// A slot's emptied place, reached through fields and variants only: the verifier's hole.
 pub struct PlanHole { slot: u32, steps: Vec<blood.cfg.Step> }
 
+/// Whether an all-dying projected drop has been checked for whole-slot coalescing at its point.
+@derive(Copy, Eq)
+priv enum CoalesceState { Untested, Active, Blocked }
+
+/// How a CFG op touches a slot, for the dead-slot scan: none, uses it, or overwrites it.
+@derive(Copy, Eq)
+priv enum SlotTouch { None, Used, Overwritten }
+
+/// The CFG point and starting op position of a drop group.
+@derive(Copy)
+priv struct PlanDropLoc { priv pk: u64, priv bi: u64, priv next_pos: u64 }
+
 /// The walk's fixed inputs and running answers: each slot's BIR type and lending flag, the
 /// slots that must be zeroed, and the slots the current step touched with their states before.
 /// `held`: the drops that wait for good (`plan_drop_waits`); `rewalk`: one was just added, so
 /// the fixed point starts over without it. `lin` / `lin_ready`: which of the module's types hold
 /// a value that must be consumed (`blood.prove.own_linear_types`), seeded from `PlanTypeCache` or
-/// populated lazily via `plan_ensure_lin`. Direct callers of `slots/holes.blood` rely on the default
-/// `lin_ready = true` (or call `plan_ensure_lin` first); `plan_slots` starts with `lin_ready = false`
-/// on a cold cache and calls `plan_ensure_lin` before `plan_drops_at`'s `ScopeEnd`/`Maybe` check
+/// populated lazily via `plan_ensure_lin`. Direct callers of `slots/holes.blood` rely on the
+/// default `lin_ready = true` (or call `plan_ensure_lin` first); `plan_slots` starts with
+/// `lin_ready = false` on a cold cache and calls `plan_ensure_lin` before `plan_drops_at`'s
+/// `ScopeEnd`/`Maybe` check
 /// and before every projected (`steps.len() > 0`) `plan_take` / `plan_store` / `plan_drop_applies`
 /// / `plan_drop_waits` call into `slots/holes.blood`.
 /// `pool`, `field_counts`, `variant_counts`, and `pure_owning` are per-function caches
@@ -33,6 +46,11 @@ priv struct PlanWalk {
     pure_owning: Map<u32, bool> = Map.new()
     scratch_tys: Vec<u32> = []
     scratch_steps: Vec<blood.cfg.Step> = []
+    priv coalesce: Vec<CoalesceState> = []
+    priv dead_blocks: Map<u64, bool> = Map.new()
+    priv dead_stamp: Vec<u32> = []
+    priv dead_gen: u32 = 0u32
+    priv dead_queue: Vec<u32> = []
 }
 
 /// Materializes `w.lin` on first use over `(m, memo)` when `w.lin_ready` is false.
@@ -45,7 +63,14 @@ priv fn plan_ensure_lin(m: compiler.BirModule, memo: compiler.AbiMemo, mut w: Pl
 }
 
 /// The final replay's answers: per op step, per drop candidate, and per store op.
-priv struct PlanOut { steps: Vec<Vec<Vec<compiler.SlotChange>>>, drops: Vec<Vec<compiler.SlotChange>>, kept: Vec<bool>, stores: Vec<Option<blood.cfg.StoreAction>>, maybe: Vec<bool> }
+priv struct PlanOut {
+    priv steps: Vec<Vec<Vec<compiler.SlotChange>>>
+    priv drops: Vec<Vec<compiler.SlotChange>>
+    priv kept: Vec<bool>
+    priv stores: Vec<Option<blood.cfg.StoreAction>>
+    priv maybe: Vec<bool>
+    priv whole: Vec<bool> = []
+}
 
 /// An op's own effect on slots: its taken sites, and unless only takes run, its filled places
 /// and defined locals.
@@ -85,6 +110,7 @@ priv struct PlanSlotCtx {
     index: view PlanDropIndex
     touch_off: view Vec<u32>
     touches: view Vec<blood.cfg.Touch>
+    priv succs: PlanSuccs
 }
 
 /// Per-walk read-only plan, entry-state table, and recording flag for block-walk helpers.
@@ -135,15 +161,264 @@ priv fn plan_op_effect(ctx: PlanSlotCtx, bctx: PlanBlockCtx, oi: blood.cfg.OpId,
     }
 }
 
-priv fn plan_drops_at(ctx: PlanSlotCtx, bctx: PlanBlockCtx, pk: u64, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut) fails { blood.Unsupported } {
-    if pk >= ctx.index.head.len() { return }
-    let cur = ctx.index.head[pk]
+priv fn plan_coalesce_steps_ok(steps: Vec<blood.cfg.Step>) -> bool {
+    for step in steps {
+        if !(step is .Field | .VariantField) { break false }
+    } else { true }
+}
+
+priv fn plan_op_slot_touch(ctx: PlanSlotCtx, bctx: PlanBlockCtx, oi: blood.cfg.OpId, si: u64) -> SlotTouch {
+    let idx = blood.Ordinal.index(oi)
+    let count = bctx.p.temps.ops[idx].len()
+    let has_effects = idx < ctx.env.ops.len() && ctx.env.ops[idx].step_effects.len() == count
+    if has_effects {
+        for se in ctx.env.ops[idx].step_effects {
+            if se is .DropSlot { slot } && slot.to_u64() == si { return .Used }
+        }
+    }
+    let kills = false
+    let lo = ctx.touch_off[idx].to_u64()
+    let hi = ctx.touch_off[idx + 1].to_u64()
+    for ti in lo..hi {
+        let touch = ctx.touches[ti]
+        match touch.operand {
+            .Site { site } => {
+                let pid = ctx.g.use_site(site).place
+                if !plan_computed_id(ctx.g, ctx.env, pid) && plan_place_slot(ctx.g, ctx.env, pid) is .Some(s) && s == si {
+                    return .Used
+                }
+            }
+            .Place { place } => {
+                if !plan_computed_id(ctx.g, ctx.env, place) && plan_place_slot(ctx.g, ctx.env, place) is .Some(s) && s == si {
+                    if touch.access is .Fill && ctx.g.place_view(place).steps.len() == 0
+                        && ctx.g.ops.rows[idx] is .Fill {
+                        kills = true
+                    } else { return .Used }
+                }
+            }
+            .Local { local } => {
+                if blood.Ordinal.index(local) == si {
+                    if touch.access is .Define && ctx.g.ops.rows[idx] is .Bind {
+                        kills = true
+                    } else { return .Used }
+                }
+            }
+            .Temp => ()
+        }
+    }
+    if !kills || count == 0 { return .None }
+    if has_effects {
+        let ok = for se in ctx.env.ops[idx].step_effects {
+            if se is .OpTouches { break true }
+            if se is .FillSlot { slot } && slot.to_u64() == si { break true }
+        } else { false }
+        if !ok { return .None }
+    }
+    .Overwritten
+}
+
+priv fn plan_block_slot_touch(ctx: PlanSlotCtx, bctx: PlanBlockCtx, bi: u64, start_pos: u64, si: u64) -> SlotTouch {
+    for pos in start_pos..ctx.g.blocks.rows[bi].ops.len() {
+        match plan_op_slot_touch(ctx, bctx, ctx.g.blocks.rows[bi].ops[pos], si) {
+            .None => ()
+            .Used => return .Used
+            .Overwritten => return .Overwritten
+        }
+    }
+    .None
+}
+
+/// Whether no path after this point uses `si` without overwriting it whole. Runs for every owning
+/// struct, including `plan_pure_owning` ones: a whole-slot `DropSlot` clears `verify_bir_own`'s
+/// `partial` bit and skips `needs_zero`, which a later plain-field read or projected fill/replace
+/// through `from_empty`/`unwritten` would observe.
+priv fn plan_slot_dead_after(ctx: PlanSlotCtx, bctx: PlanBlockCtx, bi: u64, next_pos: u64, si: u64, mut w: PlanWalk) -> bool {
+    match plan_block_slot_touch(ctx, bctx, bi, next_pos, si) {
+        .Used => return false
+        .Overwritten => return true
+        .None => ()
+    }
+    let slo = ctx.succs.off[bi].to_u64()
+    let shi = ctx.succs.off[bi + 1].to_u64()
+    if slo == shi { return true }
+    if si > std.u32.MAX.to_u64() { return false }
+    let nb = ctx.g.blocks.rows.len()
+    if w.dead_stamp.len() != nb || w.dead_gen == std.u32.MAX {
+        w.dead_stamp = Vec.filled(nb, 0u32)
+        w.dead_gen = 0u32
+    }
+    w.dead_gen += 1u32
+    let gen = w.dead_gen
+    w.dead_queue.clear()
+    for sk in slo..shi {
+        let t = ctx.succs.ids[sk].to_u64()
+        if t >= nb { return false }
+        if w.dead_stamp[t] != gen {
+            w.dead_stamp[t] = gen
+            w.dead_queue.push(t.to_u32())
+        }
+    }
+    let qh: u64 = 0
+    while qh < w.dead_queue.len() {
+        let b = w.dead_queue[qh].to_u64()
+        qh += 1
+        let key = (si << 32) | b
+        if w.dead_blocks.get_cloned(key) is .Some(cached) {
+            if !cached { return false }
+            continue
+        }
+        match plan_block_slot_touch(ctx, bctx, b, 0, si) {
+            .Used => {
+                w.dead_blocks.insert(key, false)
+                return false
+            }
+            .Overwritten => {
+                w.dead_blocks.insert(key, true)
+                continue
+            }
+            .None => {
+                let blo = ctx.succs.off[b].to_u64()
+                let bhi = ctx.succs.off[b + 1].to_u64()
+                for sk in blo..bhi {
+                    let t = ctx.succs.ids[sk].to_u64()
+                    if t >= nb { return false }
+                    if w.dead_stamp[t] != gen {
+                        w.dead_stamp[t] = gen
+                        w.dead_queue.push(t.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    for k in 0..w.dead_queue.len() {
+        let b = w.dead_queue[k].to_u64()
+        w.dead_blocks.insert((si << 32) | b, true)
+    }
+    true
+}
+
+@inline
+priv fn plan_is_coalesce_cand(acts: PlanActs, held: Vec<bool>, slot: u32, ci: u64) -> bool {
+    let c = acts.drops[ci]
+    c.slot == slot && c.kind is .Value && c.steps.len() > 0 && !(ci < held.len() && held[ci])
+}
+
+/// Whether the group of projected drops at `loc` on `di`'s slot covers every owning child of its
+/// struct/tuple root and dies before any use, so one whole-slot drop replaces it. Live already
+/// ran `plan_drop_kills_loan_one(..., projected: true)` on each projected drop, which rules out
+/// any active loan on the slot root, so the whole-slot drop kills none. The coverage loop keeps
+/// `set_id` local, so `plan_pool_maybe_compact` must not run inside it; compaction only retains
+/// set IDs referenced by `entry` and `occ`.
+priv fn plan_can_coalesce(ctx: PlanSlotCtx, bctx: PlanBlockCtx, loc: PlanDropLoc, di: u64, mut memo: compiler.AbiMemo, mut w: PlanWalk) -> bool fails { blood.Unsupported } {
+    let d = ctx.acts.drops[di]
+    let si = d.slot.to_u64()
+    if !(si < ctx.g.locals.rows.len() && si < w.slot_tys.len() && si < bctx.p.boundary.slot_own.len()
+        && si < bctx.p.boundary.slot_kinds.len()) { return false }
+    if !(bctx.p.boundary.slot_own[si] is .Ordinary) { return false }
+    if bctx.p.boundary.slot_kinds[si] is .ParamBorrow | .ParamInout { return false }
+    let m = ctx.env.module
+    let root_ty = w.slot_tys[si]
+    let rti = root_ty.to_u64()
+    if !(rti < m.types.len() && (m.types[rti] is .Struct | .Tuple)) { return false }
+    plan_ensure_lin(m, memo, mut w)
+    if rti < w.lin.len() && w.lin[rti] != 0u8 { return false }
+    if !compiler.owns_buf(m, root_ty, mut memo) { return false }
+    let .Some(n_top) = plan_counted_child_count(m, mut memo, mut w, root_ty, .Field { index: 0u32 }) else { return false }
+    if n_top == 0 { return false }
+    let scan = di.to_u32()
+    let n_cands: u64 = 0
+    while scan != std.u32.MAX {
+        let ci = scan.to_u64()
+        scan = ctx.index.next[ci]
+        if plan_is_coalesce_cand(ctx.acts, w.held, d.slot, ci) {
+            if !plan_coalesce_steps_ok(ctx.acts.drops[ci].steps) { return false }
+            n_cands += 1
+        }
+    }
+    if n_cands < 2 || n_cands < n_top { return false }
+    let set_id = 0u32
+    let count: u64 = 0
+    let covered = false
+    let scan2 = di.to_u32()
+    while scan2 != std.u32.MAX {
+        let ci = scan2.to_u64()
+        scan2 = ctx.index.next[ci]
+        if plan_is_coalesce_cand(ctx.acts, w.held, d.slot, ci) {
+            let slice = ctx.acts.drops[ci].steps.view_of()
+            let .Some(at_ty) = plan_resolve_path(m, mut memo, mut w, root_ty, slice) else { return false }
+            if !blood.prove.owns_or_linear(m, mut memo, w.lin, at_ty) { continue }
+            if plan_pool_in_holes(w.pool, set_id, slice) { continue }
+            count += 1
+            match plan_widen_len(m, mut memo, mut w, set_id, slice) {
+                .None => { covered = true; break }
+                .Some(top_len) => {
+                    let pid = plan_pool_intern_slice(mut w.pool, slice[0..top_len])?
+                    set_id = plan_pool_insert_pid(mut w.pool, set_id, pid)?
+                }
+            }
+        }
+    }
+    if !covered || count < 2 { return false }
+    plan_slot_dead_after(ctx, bctx, loc.bi, loc.next_pos, si, mut w)
+}
+
+priv fn plan_try_coalesce(ctx: PlanSlotCtx, bctx: PlanBlockCtx, loc: PlanDropLoc, di: u64, mut memo: compiler.AbiMemo, occ: PlanOcc, mut w: PlanWalk, mut tried: Vec<u32>) -> bool fails { blood.Unsupported } {
+    let d = ctx.acts.drops[di]
+    let si = d.slot.to_u64()
+    if !(d.kind is .Value) || d.steps.len() == 0 { return false }
+    let held = di < w.held.len() && w.held[di]
+    let ready = !held && si < occ.states.len() && occ.states[si] is .Init
+        && plan_hole_id(occ, si) == 0u32 && !plan_mixed(occ, si)
+    let st: CoalesceState = if di < w.coalesce.len() { w.coalesce[di] } else { .Untested }
+    match st {
+        .Active => {
+            if ready { return true }
+            w.coalesce[di] = .Blocked
+            w.rewalk = true
+            if !tried.contains(d.slot) { tried.push(d.slot) }
+            false
+        }
+        .Blocked => {
+            if ready && !tried.contains(d.slot) { tried.push(d.slot) }
+            false
+        }
+        .Untested => {
+            if !ready || ctx.index.next[di] == std.u32.MAX || tried.contains(d.slot) { return false }
+            let ok = plan_can_coalesce(ctx, bctx, loc, di, mut memo, mut w)?
+            if w.coalesce.len() < ctx.acts.drops.len() {
+                w.coalesce = Vec.filled(ctx.acts.drops.len(), .Untested)
+            }
+            if ok {
+                w.coalesce[di] = .Active
+                return true
+            }
+            w.coalesce[di] = .Blocked
+            tried.push(d.slot)
+            false
+        }
+    }
+}
+
+priv fn plan_drops_at(ctx: PlanSlotCtx, bctx: PlanBlockCtx, loc: PlanDropLoc, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut) fails { blood.Unsupported } {
+    if loc.pk >= ctx.index.head.len() { return }
+    let cur = ctx.index.head[loc.pk]
+    let tried: Vec<u32> = []
     while cur != std.u32.MAX {
         let di = cur.to_u64()
         cur = ctx.index.next[di]
         let d = ctx.acts.drops[di]
         w.touched.clear()
         let si = d.slot.to_u64()
+        if plan_try_coalesce(ctx, bctx, loc, di, mut memo, occ, mut w, mut tried)? {
+            plan_empty(mut occ, mut w, d.slot)
+            if bctx.record {
+                out.kept[di] = true
+                out.whole[di] = true
+                out.drops[di] = plan_changes(occ, w)
+            }
+            plan_pool_maybe_compact(mut w.pool, bctx.entry, occ)?
+            continue
+        }
         let no_free = !(d.kind is blood.cfg.DropKind.Value)
         // Only `DropKind.ScopeEnd` (never `DropKind.Shell` from `live.shell_ends`) may transition
         // a non-linear `SlotState.Maybe` non-owning lender back to `Uninit` without a drop flag.
@@ -180,12 +455,12 @@ priv fn plan_drops_at(ctx: PlanSlotCtx, bctx: PlanBlockCtx, pk: u64, mut memo: c
 priv fn plan_walk_block(ctx: PlanSlotCtx, bctx: PlanBlockCtx, bi: u64, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut) fails { blood.Unsupported } {
     let base_op = 2u64 * ctx.index.nb
     let after_op = base_op + ctx.index.no
-    plan_drops_at(ctx, bctx, bi, mut memo, mut occ, mut w, mut out)?
+    plan_drops_at(ctx, bctx, PlanDropLoc { pk: bi, bi, next_pos: 0 }, mut memo, mut occ, mut w, mut out)?
     let blen = ctx.g.blocks.rows[bi].ops.len()
     for pos in 0..blen {
         let oi = ctx.g.blocks.rows[bi].ops[pos]
         let i = blood.Ordinal.index(oi)
-        plan_drops_at(ctx, bctx, base_op + i, mut memo, mut occ, mut w, mut out)?
+        plan_drops_at(ctx, bctx, PlanDropLoc { pk: base_op + i, bi, next_pos: pos }, mut memo, mut occ, mut w, mut out)?
         let count = bctx.p.temps.ops[i].len()
         let has_effects = i < ctx.env.ops.len() && ctx.env.ops[i].step_effects.len() == count
         for si in 0..count {
@@ -205,10 +480,10 @@ priv fn plan_walk_block(ctx: PlanSlotCtx, bctx: PlanBlockCtx, bi: u64, mut memo:
             }
             if bctx.record { out.steps[i][si] = plan_changes(occ, w) }
         }
-        plan_drops_at(ctx, bctx, after_op + i, mut memo, mut occ, mut w, mut out)?
+        plan_drops_at(ctx, bctx, PlanDropLoc { pk: after_op + i, bi, next_pos: pos + 1 }, mut memo, mut occ, mut w, mut out)?
         plan_pool_maybe_compact(mut w.pool, bctx.entry, occ)?
     }
-    plan_drops_at(ctx, bctx, ctx.index.nb + bi, mut memo, mut occ, mut w, mut out)?
+    plan_drops_at(ctx, bctx, PlanDropLoc { pk: ctx.index.nb + bi, bi, next_pos: blen }, mut memo, mut occ, mut w, mut out)?
 }
 
 /// Where paths meet, a slot holds what all of them left, or `Maybe`; a hole on any path stays a
@@ -304,7 +579,7 @@ priv struct PlanFrontier {
 
 /// Runs the forward fixed-point loop over dirty blocks until entry states stabilize or a newly
 /// held drop sets `w.rewalk`.
-priv fn plan_solve_slot_entries(ctx: PlanSlotCtx, p: blood.cfg.Plan, succs: PlanSuccs, mut front: PlanFrontier, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut) fails { blood.Unsupported } {
+priv fn plan_solve_slot_entries(ctx: PlanSlotCtx, p: blood.cfg.Plan, mut front: PlanFrontier, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut) fails { blood.Unsupported } {
     let nb = front.entry.len()
     let ns = w.slot_tys.len()
     let rounds: u64 = 0
@@ -317,10 +592,10 @@ priv fn plan_solve_slot_entries(ctx: PlanSlotCtx, p: blood.cfg.Plan, succs: Plan
             plan_occ_copy_into(mut occ, front.entry[bi])
             plan_pool_maybe_compact(mut w.pool, front.entry, occ)?
             plan_walk_block(ctx, PlanBlockCtx { p, entry: front.entry, record: false }, bi, mut memo, mut occ, mut w, mut out)?
-            let slo = succs.off[bi].to_u64()
-            let shi = succs.off[bi + 1].to_u64()
+            let slo = ctx.succs.off[bi].to_u64()
+            let shi = ctx.succs.off[bi + 1].to_u64()
             for sk in slo..shi {
-                let ti = succs.ids[sk].to_u64()
+                let ti = ctx.succs.ids[sk].to_u64()
                 if ti >= nb { fail plan_invalid() }
                 if !front.reached[ti] {
                     plan_occ_copy_into(mut front.entry[ti], occ)
@@ -352,6 +627,7 @@ priv fn plan_replay_slots(ctx: PlanSlotCtx, start_states: Vec<compiler.SlotState
     let out = PlanOut {
         steps: [Vec.filled(row.len(), Vec.new<compiler.SlotChange>()) for row in p.temps.ops],
         drops: Vec.filled(ctx.acts.drops.len(), Vec.new<compiler.SlotChange>()), kept: Vec.filled(ctx.acts.drops.len(), false),
+        whole: Vec.filled(ctx.acts.drops.len(), false),
         stores: Vec.filled(no, Option<blood.cfg.StoreAction>.None), maybe: Vec.filled(no, false),
     }
     for bi in 0..nb {
@@ -390,7 +666,12 @@ priv fn plan_commit_slots(g: blood.cfg.Cfg, move acts: PlanActs, move out: PlanO
     let changes: Vec<Vec<compiler.SlotChange>> = Vec.filled(p.actions.len(), Vec.new<compiler.SlotChange>())
     for di in 0..acts.drops.len() {
         if out.kept[di] {
-            p.actions.push(blood.cfg.PlannedAction.Drop { of: acts.drops[di].clone() })
+            if di < out.whole.len() && out.whole[di] {
+                let d = acts.drops[di]
+                p.actions.push(.Drop { of: blood.cfg.Drop { slot: d.slot, steps: [], at: d.at, kind: .Value } })
+            } else {
+                p.actions.push(.Drop { of: acts.drops[di].clone() })
+            }
             changes.push(out.drops[di].clone())
         }
     }
@@ -422,7 +703,8 @@ priv fn plan_commit_slots(g: blood.cfg.Cfg, move acts: PlanActs, move out: PlanO
 /// skips any drop whose slot has nothing to end there. A second replay of each block from its
 /// fixed entry records every step's changes, each store's action and the slots to zero (`Maybe`
 /// block entries require `needs_zero` only when `owns_buf` holds, matching `verify_bir_own` and
-/// `llvm/home.blood`, plus any slot carrying an owning hole).
+/// `llvm/home.blood`, plus any slot carrying an owning hole). Whole-slot coalescing turns a
+/// group of all-dying local struct/tuple leaf drops at one point into one whole-slot drop.
 priv fn plan_slots(g: blood.cfg.Cfg, mode: ModeResult, s2_marked: Vec<bool>, mut env: blood.cfg.WriteEnv, given: PlanActs, mut memo: compiler.AbiMemo, mut types: PlanTypeCache, mut p: blood.cfg.Plan) fails { blood.Unsupported } {
     plan_boundary_kinds(g, env, mode, s2_marked, mut p)?
     let acts = plan_whole_enum_drops(given, p.boundary.slot_own)
@@ -449,12 +731,12 @@ priv fn plan_slots(g: blood.cfg.Cfg, mode: ModeResult, s2_marked: Vec<bool>, mut
     let index = plan_build_drop_index(nb, no, acts.drops)
     let (touch_off, touches, _defs) = own_build_op_touches(g)
     let (succ_off, succ_ids) = plan_build_succs(g)
-    let ctx = PlanSlotCtx { g, env, acts, index, touch_off, touches }
+    let ctx = PlanSlotCtx { g, env, acts, index, touch_off, touches, succs: PlanSuccs { off: succ_off, ids: succ_ids } }
     let out = PlanOut { steps: [], drops: [], kept: [], stores: [], maybe: [] }
     let start_states = [plan_start_state(k) for k in p.boundary.slot_kinds]
     let occ = PlanOcc { states: Vec.filled(start_states.len(), compiler.SlotState.Uninit) }
-    // Each pass walks to a fixed point and records; a drop found to wait for good (`held`) starts
-    // the walk over, at most once per drop.
+    // Each pass walks to a fixed point and records; a drop found to wait for good (`held`) or
+    // blocked coalescing starts the walk over, at most once per drop for each.
     let front = PlanFrontier {
         entry: Vec.filled(nb, PlanOcc { states: [] }),
         reached: Vec.filled(nb, false),
@@ -463,9 +745,12 @@ priv fn plan_slots(g: blood.cfg.Cfg, mode: ModeResult, s2_marked: Vec<bool>, mut
     let passes: u64 = 0
     loop {
         passes += 1
-        if passes > acts.drops.len() + 2 { fail plan_invalid() }
+        if passes > 2u64 * acts.drops.len() + 2 { fail plan_invalid() }
         w.rewalk = false
         if passes > 1 {
+            for ci in 0..w.coalesce.len() {
+                if w.coalesce[ci] is .Active { w.coalesce[ci] = .Untested }
+            }
             for bi in 0..nb {
                 front.reached[bi] = false
                 front.dirty[bi] = false
@@ -482,7 +767,7 @@ priv fn plan_slots(g: blood.cfg.Cfg, mode: ModeResult, s2_marked: Vec<bool>, mut
         front.entry[e0].states.append_copy(start_states)
         front.reached[e0] = true
         front.dirty[e0] = true
-        plan_solve_slot_entries(ctx, p, PlanSuccs { off: succ_off, ids: succ_ids }, mut front, mut memo, mut occ, mut w, mut out)?
+        plan_solve_slot_entries(ctx, p, mut front, mut memo, mut occ, mut w, mut out)?
         if w.rewalk { continue }
         out = plan_replay_slots(ctx, start_states, front, mut memo, mut occ, mut w, mut p)?
         if w.rewalk { continue }

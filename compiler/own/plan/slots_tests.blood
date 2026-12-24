@@ -1,0 +1,526 @@
+/// Tests for whole-slot drop coalescing of all-dying local struct and tuple leaf drops.
+namespace blood.own
+
+priv fn sl_gate_counts(run: GateRun, slot: u32) -> (u64, u64) {
+    sl_plan_counts(run.planned.plan, slot)
+}
+
+priv fn sl_plan_counts(p: blood.cfg.Plan, slot: u32) -> (u64, u64) {
+    let whole: u64 = 0
+    let proj: u64 = 0
+    for a in p.actions {
+        if a is .Drop { of } && of.slot == slot && of.kind is .Value {
+            if of.steps.len() == 0 { whole += 1 } else { proj += 1 }
+        }
+    }
+    (whole, proj)
+}
+
+priv fn sl_direct_plan(src: str, want: str, move drops: Vec<blood.cfg.Drop>, ownership: Option<compiler.BirSlotOwn>) -> blood.cfg.Plan fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let pb = compile_probe_closed("${GATE_STD}${src}", want)?
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    let planned = plan_cfg(checked.cfg, pb.env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env)?
+    let p2 = planned.plan
+    p2.actions = []
+    let g = planned.graph
+    if ownership is .Some(value) && env.header.slots.len() > 0 {
+        env.header.slots[0].ownership = value
+    }
+    let memo = compiler.abi_memo(env.module)
+    let types = PlanTypeCache {}
+    let ns = env.header.slots.len()
+    plan_slots(g, checked.mode, Vec.filled(ns, false), mut env, PlanActs { drops, restores: [], unknown: [] }, mut memo, mut types, mut p2)?
+    p2
+}
+
+priv fn sl_two_field_drops(slot: u32, at: blood.cfg.Point) -> Vec<blood.cfg.Drop> {
+    let out: Vec<blood.cfg.Drop> = []
+    for idx in 0..2u64 {
+        out.push(blood.cfg.Drop { slot, steps: [.Field { index: idx.to_u32() }], at, kind: .Value })
+    }
+    out
+}
+
+priv fn sl_loop_header(g: blood.cfg.Cfg) -> Option<u64> {
+    let (off, ids) = plan_build_succs(g)
+    let nb = g.blocks.rows.len()
+    for bi in 0..nb {
+        let lo = off[bi].to_u64()
+        let hi = off[bi + 1].to_u64()
+        for sk in lo..hi {
+            let t = ids[sk].to_u64()
+            if t <= bi { return .Some(t) }
+        }
+    }
+    .None
+}
+
+priv fn sl_projected_fill_op(g: blood.cfg.Cfg, touch_off: Vec<u32>, touches: Vec<blood.cfg.Touch>) -> Option<u32> {
+    for i in 0..g.ops.rows.len() {
+        let lo = touch_off[i].to_u64()
+        let hi = touch_off[i + 1].to_u64()
+        for ti in lo..hi {
+            let touch = touches[ti]
+            if touch.access is .Fill && touch.operand is .Place { place } && g.place_view(place).steps.len() > 0 {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+priv fn sl_direct_before_fill(src: str, want: str) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let pb = compile_probe_closed("${GATE_STD}${src}", want)?
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    let planned = plan_cfg(checked.cfg, pb.env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env)?
+    let p2 = planned.plan
+    p2.actions = []
+    let g = planned.graph
+    let (touch_off, touches, _defs) = own_build_op_touches(g)
+    let .Some(fill_i) = sl_projected_fill_op(g, touch_off, touches) else {
+        assert false
+        0u32
+    }
+    let memo = compiler.abi_memo(env.module)
+    let types = PlanTypeCache {}
+    let ns = env.header.slots.len()
+    let drops = sl_two_field_drops(0u32, blood.cfg.Point.BeforeOp { op: blood.Ordinal.of(fill_i.to_u64()) })
+    plan_slots(g, checked.mode, Vec.filled(ns, false), mut env, PlanActs { drops, restores: [], unknown: [] }, mut memo, mut types, mut p2)?
+    sl_plan_counts(p2, 0u32)
+}
+
+priv fn sl_field_read_op(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, touch_off: Vec<u32>, touches: Vec<blood.cfg.Touch>, slot: u32, field: u32) -> Option<u32> {
+    for i in 0..g.ops.rows.len() {
+        let lo = touch_off[i].to_u64()
+        let hi = touch_off[i + 1].to_u64()
+        for ti in lo..hi {
+            let touch = touches[ti]
+            if (touch.access is .Inspect) || (touch.access is .Choose) {
+                let found: Option<blood.cfg.PlaceId> = match touch.operand {
+                    .Place { place } => .Some(place)
+                    .Site { site } => .Some(g.use_site(site).place)
+                    _ => .None
+                }
+                if found is .Some(place) {
+                    let steps = g.place_view(place).steps
+                    if steps.len() == 1 {
+                        match steps[0] {
+                            .Field { index } => {
+                                if index == field && plan_place_slot(g, env, place) is .Some(s) && s == slot.to_u64() {
+                                    return .Some(i.to_u32())
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sl_direct_before_field_read(src: str, want: str, slot: u32, field: u32) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let pb = compile_probe_closed("${GATE_STD}${src}", want)?
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    let planned = plan_cfg(checked.cfg, pb.env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env)?
+    let p2 = planned.plan
+    p2.actions = []
+    let g = planned.graph
+    let (touch_off, touches, _defs) = own_build_op_touches(g)
+    let .Some(read_i) = sl_field_read_op(g, env, touch_off, touches, slot, field) else {
+        assert false
+        0u32
+    }
+    let memo = compiler.abi_memo(env.module)
+    let types = PlanTypeCache {}
+    let ns = env.header.slots.len()
+    let drops = sl_two_field_drops(slot, blood.cfg.Point.BeforeOp { op: blood.Ordinal.of(read_i.to_u64()) })
+    plan_slots(g, checked.mode, Vec.filled(ns, false), mut env, PlanActs { drops, restores: [], unknown: [] }, mut memo, mut types, mut p2)?
+    sl_plan_counts(p2, slot)
+}
+
+priv const SL_PAIR_PRE: str = """
+namespace p
+struct Pair { pub a: str, pub b: str, pub tag: u64 }
+fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), tag: 9u64 } }
+fn peek(r: view Pair) -> u64 { r.tag }
+"""
+
+test "slots coalesce: struct with owning and copy fields coalesces on early fail and return" {
+    let pre = """
+namespace p
+struct Bad { pub c: u64 }
+struct Rec { pub a: str, pub b: str, pub c: std.Vec<u64>, pub count: u64 }
+fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), c: std.Vec.new<u64>(), count: 42u64 } }
+fn peek(r: view Rec) -> u64 { r.count }
+"""
+    let fail_src = """
+fn probe(c: bool) -> u64 fails { Bad } {
+    let r = mk()
+    let n = peek(r)
+    if c { fail Bad { c: n } }
+    n
+}
+"""
+    let fail_run = gate_run("${pre}${fail_src}", ".probe")?
+    let (fw, fp) = sl_gate_counts(fail_run, 1u32)
+    assert fw == 1 && fp == 0
+    assert !fail_run.planned.plan.boundary.needs_zero[1u64]
+    assert gate_frees(fail_run.f, 1u32) == 1
+    assert gate_whole_drops_full(fail_run)
+    let ret_src = """
+fn probe(c: bool) -> u64 {
+    let r = mk()
+    let n = peek(r)
+    if c { return n }
+    n
+}
+"""
+    let ret_run = gate_run("${pre}${ret_src}", ".probe")?
+    let (rw, rp) = sl_gate_counts(ret_run, 1u32)
+    assert rw == 1 && rp == 0
+    assert !ret_run.planned.plan.boundary.needs_zero[1u64]
+    assert gate_frees(ret_run.f, 1u32) == 1
+    assert gate_whole_drops_full(ret_run)
+    let refill_src = """
+fn probe(c: bool) -> u64 fails { Bad } {
+    let r = mk()
+    let s = move r.a
+    r.a = move s
+    let n = peek(r)
+    if c { fail Bad { c: n } }
+    n
+}
+"""
+    let refill_run = gate_run("${pre}${refill_src}", ".probe")?
+    let (fw2, fp2) = sl_gate_counts(refill_run, 1u32)
+    assert fw2 == 1 && fp2 == 0
+    assert refill_run.planned.plan.boundary.needs_zero[1u64]
+    assert gate_frees(refill_run.f, 1u32) == 1
+    let branch_src = """
+fn probe(c: bool) -> u64 fails { Bad } {
+    let r = mk()
+    if c { fail Bad { c: 1u64 } }
+    r.count + std.text.len(r.a) + std.text.len(r.b)
+}
+"""
+    let branch_run = gate_run("${pre}${branch_src}", ".probe")?
+    let (bw, _) = sl_gate_counts(branch_run, 1u32)
+    assert bw >= 1
+    assert gate_whole_drops_full(branch_run)
+    let fresh_src = """
+namespace p
+struct Rec { pub a: str, pub b: str, pub count: u64 }
+fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), count: 42u64 } }
+fn peek(r: view Rec) -> u64 { r.count }
+fn probe() -> u64 {
+    let r = mk()
+    peek(r)
+}
+"""
+    let at = blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(0) }
+    let fresh = sl_direct_plan(fresh_src, ".probe", move sl_two_field_drops(0u32, at), .None)?
+    let (dw, dp) = sl_plan_counts(fresh, 0u32)
+    assert dw == 1 && dp == 0
+    assert !fresh.boundary.needs_zero[0u64]
+}
+
+test "slots coalesce: tuple and nested struct with a non-pure owning child coalesce whole" {
+    let tuple_src = """
+namespace p
+fn mk() -> (str, str) { (std.text.concat("a", "b"), std.text.concat("c", "d")) }
+fn peek(a: view str, b: view str) -> u64 { std.text.len(a) + std.text.len(b) }
+fn probe() -> u64 {
+    let p = mk()
+    peek(p.0, p.1)
+}
+"""
+    let tuple_run = gate_run(tuple_src, ".probe")?
+    let (tw, tp) = sl_gate_counts(tuple_run, 0u32)
+    assert tw == 1 && tp == 0
+    assert !tuple_run.planned.plan.boundary.needs_zero[0u64]
+    assert gate_frees(tuple_run.f, 0u32) == 1
+    let nested_src = """
+namespace p
+struct Span { pub path: str, pub start: u64 }
+struct Outer { pub span: Span, pub note: str }
+fn mk_span() -> Span { Span { path: std.text.concat("a", "b"), start: 3u64 } }
+fn mk() -> Outer { Outer { span: mk_span(), note: std.text.concat("c", "d") } }
+fn peek(o: view Outer) -> u64 { o.span.start }
+fn probe() -> u64 {
+    let o = mk()
+    peek(o)
+}
+"""
+    let nested_run = gate_run(nested_src, ".probe")?
+    let (nw, np) = sl_gate_counts(nested_run, 0u32)
+    assert nw == 1 && np == 0
+    assert !nested_run.planned.plan.boundary.needs_zero[0u64]
+    assert gate_frees(nested_run.f, 0u32) == 1
+}
+
+test "slots coalesce: plain field read after owning fields die blocks whole coalescing" {
+    let src = """
+${SL_PAIR_PRE}
+fn probe() -> u64 {
+    let r = mk()
+    let s = move r.a
+    r.a = move s
+    let n = peek(r)
+    let m = r.tag
+    n + m
+}
+"""
+    let run = gate_run(src, ".probe")?
+    let (w, p) = sl_gate_counts(run, 0u32)
+    assert w == 0 && p >= 2
+    assert gate_whole_drops_full(run)
+    let (dw, dp) = sl_direct_before_field_read(src, ".probe", 0u32, 2u32)?
+    assert dw == 0 && dp == 2
+}
+
+test "slots coalesce: join block plain field read blocks whole coalescing on both branches" {
+    let src = """
+${SL_PAIR_PRE}
+fn probe(c: bool) -> u64 {
+    let r = mk()
+    let s = move r.a
+    r.a = move s
+    let n = if c { peek(r) } else { peek(r) + 1u64 }
+    n + r.tag
+}
+"""
+    let run = gate_run(src, ".probe")?
+    let (w, p) = sl_gate_counts(run, 1u32)
+    assert w == 0 && p >= 2
+    assert gate_whole_drops_full(run)
+}
+
+test "slots coalesce: whole overwrite coalesces while projected refill blocks coalescing" {
+    let over_src = """
+${SL_PAIR_PRE}
+fn probe() -> u64 {
+    let r = mk()
+    let n = peek(r)
+    r = mk()
+    r.tag + n
+}
+"""
+    let over_run = gate_run(over_src, ".probe")?
+    let (ow, op) = sl_gate_counts(over_run, 0u32)
+    assert ow >= 1 && op == 0
+    assert !over_run.planned.plan.boundary.needs_zero[0u64]
+    let fill_src = """
+${SL_PAIR_PRE}
+fn probe() -> u64 {
+    let r = mk()
+    r.a = std.text.concat("x", "y")
+    let n = peek(r)
+    r.tag = n + 1u64
+    r.tag
+}
+"""
+    let fill_run = gate_run(fill_src, ".probe")?
+    let (fw, fp) = sl_gate_counts(fill_run, 0u32)
+    assert fw == 0 && fp >= 2
+    assert gate_whole_drops_full(fill_run)
+}
+
+test "slots coalesce: partial drops, moved holes, conditional mixed state, and one owning field do not coalesce" {
+    let partial_src = """
+${SL_PAIR_PRE}
+fn probe() -> u64 {
+    let r = mk()
+    let s = move r.a
+    let n = std.text.len(s)
+    let m = std.text.len(r.b)
+    n + m
+}
+"""
+    let partial = gate_run(partial_src, ".probe")?
+    let (pw, pp) = sl_gate_counts(partial, 0u32)
+    assert pw == 0 && pp >= 1
+    assert gate_whole_drops_full(partial)
+    let tri_src = """
+namespace p
+struct Tri { pub a: str, pub b: str, pub c: str }
+fn mk() -> Tri { Tri { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), c: std.text.concat("e", "f") } }
+fn probe() -> u64 {
+    let r = mk()
+    let s = move r.a
+    let n = std.text.len(s)
+    let m = std.text.len(r.b)
+    let k = std.text.len(r.c)
+    n + m + k
+}
+"""
+    let tri = gate_run(tri_src, ".probe")?
+    let (tw, tp) = sl_gate_counts(tri, 0u32)
+    assert tw == 0 && tp >= 1
+    assert gate_whole_drops_full(tri)
+    let mixed_src = """
+namespace p
+struct Rec { pub a: str, pub b: str, pub tag: u64 }
+fn mk(n: u64) -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), tag: n } }
+fn eat(move s: str) -> u64 { std.text.len(s) }
+fn probe(c: bool, n: u64) -> u64 {
+    let r = mk(n)
+    let x = if c { eat(move r.a) } else { std.text.len(r.b) }
+    x + r.tag
+}
+"""
+    let mixed = gate_run(mixed_src, ".probe")?
+    let (mw, _) = sl_gate_counts(mixed, 2u32)
+    assert mw == 0
+    assert gate_whole_drops_full(mixed)
+    let one_src = """
+namespace p
+struct One { pub s: str, pub n: u64 }
+fn mk() -> One { One { s: std.text.concat("a", "b"), n: 7u64 } }
+fn peek(o: view One) -> u64 { o.n }
+fn probe() -> u64 {
+    let o = mk()
+    let s = move o.s
+    o.s = move s
+    peek(o)
+}
+"""
+    let one = gate_run(one_src, ".probe")?
+    let (ow, op) = sl_gate_counts(one, 0u32)
+    assert ow == 0 && op >= 1
+    assert gate_whole_drops_full(one)
+}
+
+test "slots coalesce: mut param, borrowed param, live field loan, and linear field do not coalesce" {
+    let rec_pre = """
+namespace p
+struct Rec { pub a: str, pub b: str, pub c: std.Vec<u64>, pub count: u64 }
+fn mk() -> Rec { Rec { a: std.text.concat("a", "b"), b: std.text.concat("c", "d"), c: std.Vec.new<u64>(), count: 42u64 } }
+fn peek(r: view Rec) -> u64 { r.count }
+"""
+    let mut_run = gate_run("${rec_pre}fn probe(mut r: Rec) -> u64 { peek(r) }", ".probe")?
+    let (mw, _) = sl_gate_counts(mut_run, 0u32)
+    assert mw == 0
+    assert gate_whole_drops_full(mut_run)
+    let view_run = gate_run("${rec_pre}fn probe(r: view Rec) -> u64 { r.count }", ".probe")?
+    let (vw, _) = sl_gate_counts(view_run, 0u32)
+    assert vw == 0
+    assert gate_whole_drops_full(view_run)
+    let loan_pre = """
+namespace p
+struct OwnedTwo { pub s1: str, pub s2: str, pub n: u64 }
+fn peek(o: view OwnedTwo) -> u64 { std.text.len(o.s1) + std.text.len(o.s2) }
+fn probe() -> u64 {
+    let o = OwnedTwo { s1: std.text.concat("a", "b"), s2: std.text.concat("c", "d"), n: 7u64 }
+    let s = move o.s1
+    o.s1 = move s
+    let vn: view u64 = o.n
+    let k = peek(o)
+    k + vn.to_owned()
+}
+"""
+    let loan = gate_run(loan_pre, ".probe")?
+    let (lw, _) = sl_gate_counts(loan, 0u32)
+    assert lw == 0
+    assert gate_whole_drops_full(loan)
+    let lin_src = """
+struct LinHold { pub name: str, pub raw: str, pub file: Fd }
+fn probe() -> u64 {
+    let h = LinHold { name: std.text.concat("a", "b"), raw: std.text.concat("c", "d"), file: open(1u64) }
+    let f = move h.file
+    let n = std.text.len(h.name)
+    let m = std.text.len(h.raw)
+    n + m + shut(move f)
+}
+"""
+    let lin = gate_run("${GATE_LINEAR}${lin_src}", ".probe")?
+    let (lw2, _) = sl_gate_counts(lin, 0u32)
+    assert lw2 == 0
+    assert gate_whole_drops_full(lin)
+}
+
+test "slots coalesce: direct plan_slots rewalk and slot/step exclusions" {
+    let straight_src = """
+namespace p
+struct Pair { pub a: str, pub b: str }
+fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d") } }
+fn peek(r: view Pair) -> u64 { std.text.len(r.a) }
+fn probe() -> u64 {
+    let r = mk()
+    peek(r)
+}
+"""
+    let at = blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(0) }
+    let drops = sl_two_field_drops(0u32, at)
+    let base = sl_direct_plan(straight_src, ".probe", move drops, .None)?
+    let (bw, bp) = sl_plan_counts(base, 0u32)
+    assert bw == 1 && bp == 0
+    assert !base.boundary.needs_zero[0u64]
+    let at2 = blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(0) }
+    let cell = sl_direct_plan(straight_src, ".probe", move sl_two_field_drops(0u32, at2), .Some(.CellDrop))?
+    let (cw, _) = sl_plan_counts(cell, 0u32)
+    assert cw == 0
+    let at3 = blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(0) }
+    let lex = sl_direct_plan(straight_src, ".probe", move sl_two_field_drops(0u32, at3), .Some(.Lexical))?
+    let (lxw, _) = sl_plan_counts(lex, 0u32)
+    assert lxw == 0
+    let at4 = blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(0) }
+    let lending = sl_direct_plan(straight_src, ".probe", move sl_two_field_drops(0u32, at4), .Some(.LendingTemp { loan: 0u32 }))?
+    let (ldw, _) = sl_plan_counts(lending, 0u32)
+    assert ldw == 0
+    let at5 = blood.cfg.Point.BeforeTerm { block: blood.Ordinal.of(0) }
+    let union_drops: Vec<blood.cfg.Drop> = [
+        blood.cfg.Drop { slot: 0u32, steps: [.UnionField { index: 0u32 }], at: at5, kind: .Value },
+        blood.cfg.Drop { slot: 0u32, steps: [.UnionField { index: 1u32 }], at: at5, kind: .Value },
+    ]
+    let uni = sl_direct_plan(straight_src, ".probe", move union_drops, .None)?
+    let (uw, _) = sl_plan_counts(uni, 0u32)
+    assert uw == 0
+    let fill_src = """
+namespace p
+struct Pair { pub a: str, pub b: str }
+fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d") } }
+fn probe() -> u64 {
+    let r = mk()
+    r.a = std.text.concat("x", "y")
+    std.text.len(r.a)
+}
+"""
+    let (dfw, dfp) = sl_direct_before_fill(fill_src, ".probe")?
+    assert dfw == 0 && dfp == 2
+    let loop_src = """
+namespace p
+struct Pair { pub a: str, pub b: str }
+fn mk() -> Pair { Pair { a: std.text.concat("a", "b"), b: std.text.concat("c", "d") } }
+fn looped(k: u64) -> u64 {
+    let r = mk()
+    let i = 0u64
+    while i < k { i = i + 1u64 }
+    i
+}
+"""
+    let pb = compile_probe_closed("${GATE_STD}${loop_src}", ".looped")?
+    let checked = check_body_full(pb.cfg, pb.env, pb.callees, .None)?
+    let env = gate_env(checked.cfg, pb.env)?
+    let planned = plan_cfg(checked.cfg, pb.env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new<blood.cfg.OpId, compiler.CSignature>(), mut env)?
+    let p2 = planned.plan
+    p2.actions = []
+    let g = planned.graph
+    let .Some(header) = sl_loop_header(g) else {
+        assert false
+        0u64
+    }
+    let memo = compiler.abi_memo(env.module)
+    let types = PlanTypeCache {}
+    let ns = env.header.slots.len()
+    let hdrops = sl_two_field_drops(1u32, blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(header) })
+    plan_slots(g, checked.mode, Vec.filled(ns, false), mut env, PlanActs { drops: hdrops, restores: [], unknown: [] }, mut memo, mut types, mut p2)?
+    let (hw, _) = sl_plan_counts(p2, 1u32)
+    assert hw == 0
+    assert p2.boundary.entry[header][1u64] is .Maybe
+    assert p2.boundary.needs_zero[1u64]
+}
