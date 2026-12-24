@@ -151,6 +151,9 @@ pub const ROOT_LOCKDEP_GRAPH_LO: u64 = 20u64;
 pub const ROOT_TRIM_FP: u64 = 24u64;
 /// Windows `QueryPerformanceFrequency` cached ticks-per-second (`u64`, `0` until first read, `std/rt/sys.blood`).
 pub const ROOT_QPF_FREQ: u64 = 32u64;
+/// The address of the table of accept turns (`u64`, `0` until first use, `std/sys/net.blood`). It shares
+/// [[ROOT_QPF_FREQ]]'s word, which only Windows uses and which has no turns, so `RtRoot` stays 1024 B.
+pub const ROOT_NET_TURNS: u64 = ROOT_QPF_FREQ
 /// In-process libLLVM state and target registration bitmask (`u32`, `compiler/emit/libllvm.blood`):
 /// bits 0..2 record initialized targets (X86, AArch64, WebAssembly); bit 28 marks a poisoned load
 /// after a module was opened, bit 29 serializes loading, bit 30 marks
@@ -272,20 +275,15 @@ pub const ROOT_LIBLLVM_STATE_HI: u64 = 428u64;
 /// Mutex serializing macOS `Security.framework` trust-settings calls (`std/sys/darwin_tls_roots.blood`).
 pub const ROOT_DARWIN_TLS_LOCK: u64 = 432u64;
 pub const ROOT_DARWIN_TLS_OWNER: u64 = 440u64;
-/// Line 7: Darwin's `__ulock_wait`, resolved lock-free (`std/rt/futex.blood`): state `u32` `0` ->
-/// `2` ready (never enters `1`; pointer stored before state via `ulock_cache_store`; its unused
-/// high `u32` (`+4`) holds [[ROOT_LINUX_SIGACTION_ABI]] so `RtRoot` stays 1024 B), then its
-/// function pointer; followed by Windows' lock-free descriptor table root,
-/// lazily resolved `ntdll.dll` entry points (`std/os/win_fd_table.blood`, `std/sys/pal/win/fs.blood`),
-/// Winsock2 `WSAStartup` once-init state (`std/sys/pal/win/net.blood`, packed into the unused
-/// high `u32` of [[ROOT_WIN_NT_STATE]] so `RtRoot` stays 1024 B), the lazily mapped terminal
-/// abnormal-exit state pointer (`std/rt/term_exit/win_exit.blood`), and Windows' per-thread FLS slot
-/// latch + index (`std/rt/win32.blood`: low `u32` state, high `u32` raw FLS index).
-pub const ROOT_ULOCK_STATE: u64 = 448u64;
-/// Cached Linux `struct sigaction` ABI (`u32`, high half of [[ROOT_ULOCK_STATE]],
-/// `std/rt/linux_sigaction.blood`): `0` unset, `1` glibc/musl, `2` Bionic LP64.
-priv const ROOT_LINUX_SIGACTION_ABI: u64 = 452
-pub const ROOT_ULOCK_FP: u64 = 456u64;
+/// Line 7: cached Linux `struct sigaction` ABI (`u32` at `448`, `std/rt/linux_sigaction.blood`;
+/// `0` unset, `1` glibc/musl, `2` Bionic LP64), bytes `452..464` free, then Windows' lock-free
+/// descriptor table root, lazily resolved `ntdll.dll` entry points (`std/os/win_fd_table.blood`,
+/// `std/sys/pal/win/fs.blood`), Winsock2 `WSAStartup` once-init state
+/// (`std/sys/pal/win/net.blood`, packed into the unused high `u32` of [[ROOT_WIN_NT_STATE]] so
+/// `RtRoot` stays 1024 B), the lazily mapped terminal abnormal-exit state pointer
+/// (`std/rt/term_exit/win_exit.blood`), and Windows' per-thread FLS slot latch + index
+/// (`std/rt/win32.blood`: low `u32` state, high `u32` raw FLS index).
+priv const ROOT_LINUX_SIGACTION_ABI: u64 = 448
 pub const ROOT_WIN_FD_TABLE: u64 = 464u64;
 pub const ROOT_WIN_NT_STATE: u64 = 472u64;
 /// Winsock2 `WSAStartup` once-init latch (`u32`, high half of [[ROOT_WIN_NT_STATE]], `std/sys/pal/win/net.blood`).
@@ -868,6 +866,35 @@ pub fn once_spin_or_park(state_at: u64, expected: u32, spins: u64) -> u64 {
         spin_loop_hint();
         spins + 1u64
     }
+}
+
+/// The zeroed table of `bytes` whose address the word at `at` holds, mapped on first use: the thread
+/// whose compare-and-set installs its mapping wins, and a loser hands its own back. Zero when the host
+/// refuses one.
+@overflow(trap)
+pub fn map_table_once(at: u64, bytes: u64) -> u64 {
+    let have = std.rt.atomic_load_at<u64>(at, .Acquire)
+    if have != 0 { return have }
+    let got = if std.os.target() is .Windows {
+        win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(.None, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        })
+    } else if std.os.target() is .Wasm {
+        0
+    } else {
+        provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(0, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0)
+        }
+    }
+    if got == 0 || got == std.rt.MAP_FAILED { return 0 }
+    let (old, won) = std.rt.atomic_cas_at<u64>(at, 0, got, .AcqRel, .Acquire)
+    if won { return got }
+    if std.os.target() is .Windows {
+        let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(got), 0, WIN_MEM_RELEASE) }
+    } else if !(std.os.target() is .Wasm) {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, bytes) }
+    }
+    old
 }
 
 priv const ONCE_COMMIT_STORE: u32 = 0u32;
