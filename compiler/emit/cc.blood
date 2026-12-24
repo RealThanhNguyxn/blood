@@ -66,9 +66,7 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
     let out = emit_cc_flags_for_resolved(purpose, target, resolved, lto)
     if cc_target_resolved(target) is Option.Some { value: pt } {
         if pt.is_windows() {
-            out.push("-fms-runtime-lib=dll")
-            out.push("-ffile-compilation-dir=.")
-            out.push("-fdebug-compilation-dir=.")
+            for wf in WINDOWS_NATIVE_FORWARD_FLAGS { out.push(wf.clone()) }
         } else if pt.is_elf() {
             out.push("-fPIC")
         }
@@ -589,6 +587,7 @@ pub fn link_plan_for(plan: blood.drive_core.LinkPlan, cc: CcIdentity, objs_dir: 
         lto_features,
         knobs,
         rt_prefix: plan.rt_prefix.clone(),
+        output_mode: plan.output_mode,
     }
 }
 
