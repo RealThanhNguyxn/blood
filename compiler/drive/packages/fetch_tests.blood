@@ -6400,7 +6400,7 @@ test "official package locked to a moved release tag is rejected" {
         let _ = pf_git(["-C", src.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "v2"])?
         let c2 = pf_git(["-C", src.clone(), "rev-parse", "HEAD"])?.trim()
         assert c1 != c2
-        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", src.clone(), upstream.clone()], PkgGitProto.File)?
+        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", src.clone(), upstream.clone()], .File)?
         let _ = pf_git(["-C", upstream.clone(), "tag", "-f", "--", "v0.0.1", c2.clone()])?
         blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
         blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "0")
@@ -6447,7 +6447,7 @@ test "official branch lock rejects a fork commit and redacts override failures" 
         let _ = pf_git(["-C", src.clone(), "tag", "fixture-fork", fork.clone()])?
         let _ = pf_git(["-C", src.clone(), "checkout", "main"])?
         assert c1 != fork
-        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", src.clone(), upstream.clone()], PkgGitProto.File)?
+        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", src.clone(), upstream.clone()], .File)?
         let _ = pf_git(["-C", upstream.clone(), "tag", "-d", "fixture-fork"])?
         let _ = pf_git(["-C", upstream.clone(), "update-ref", "refs/pull/1/head", fork.clone()])?
         blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
