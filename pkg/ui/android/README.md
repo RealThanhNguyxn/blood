@@ -59,6 +59,19 @@ The worker caches a snapshot on that request. During Activity save the View
 allows the worker up to 16 ms for a newer snapshot, then uses the last
 completed one. Close runs asynchronously on the worker after detach.
 
+### Blend like Android Views
+
+`new BloodView(context)` keeps linear-light blending. Choose
+`new BloodView(context, BloodView.Blending.SRGB)` at startup for encoded sRGB
+blending. Use the same colors and alpha as ordinary Android Views; remove any
+manual alpha compensation. Blood still accepts linear premultiplied scene colors
+and straight-alpha sRGB images.
+
+This mode uses a translucent media-overlay surface so a camera or video SurfaceView
+behind it can show through unpainted areas. A native blendable UNORM swapchain
+is required for encoded blending; otherwise the renderer uses its usual linear
+target. Rebuild the Java and native parts together.
+
 ### Callbacks from other threads
 
 Call `view.postEvent(code, data)` from any thread while the View is attached.
@@ -90,6 +103,13 @@ x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
 ends the pair; the remaining finger cannot tap. Handle these two events
 before routing common window events.
 
+During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
+Android sample. `a` is the current height, `b` the lower bound and the
+payload a little-endian u32 upper bound, all above navigation in sixteenths
+of a dp. `mods` is 1 during motion and 0 at the end. Follow the current
+height directly, including reversals. Keep using `EV_EDGES` for initial
+layout and changes outside animations.
+
 ## Touch gestures
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
@@ -112,6 +132,15 @@ The keyboard gets Back first. With the keyboard closed, the View queues
 Escape down and up on the app thread. Android can decide where Back goes
 even if that thread is busy. At the root, omit the bit so Android handles
 leaving the Activity with its normal animation.
+
+For interactive previews, return `ui.android.REQ_BACK_PREVIEW` instead of
+`REQ_BACK` until the layer closes. Handle `ui.android.EV_BACK` on the app
+thread. On Android 14+ a swipe sends `BACK_START`, then `BACK_PROGRESS`,
+then `BACK_CANCEL` or `BACK_COMMIT` in `mods`. The progress is
+`a.to_f32() / 10000.0` and `b` is the swipe edge (0 left, 1 right).
+Restore the layer on cancel. Dismiss it only on commit, which can also
+arrive alone with edge -1 for buttons and older Android versions. These
+callbacks replace the Escape pair. Request a frame for each visual update.
 
 ### NativeActivity
 
@@ -222,6 +251,10 @@ blood test pkg/ui/android/
 
 ## Native text fields
 
+Before handling a shortcut in the Activity, check `view.isComposingText()`
+on the UI thread. If true, let the keyboard finish the current word first.
+This reads the live Android editor without waiting for Blood.
+
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
 and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
@@ -229,16 +262,30 @@ line height from sp to dp using `ui.android.scaled_size(data, base_sp)`.
 Use the result for both painted text and the editor. The View sends this
 curve on attachment and when text scale changes. On Android 14 and newer,
 larger text can scale less than smaller text. For a
-Message, set `max_height`; the editor scrolls past that height.
+Message, set `max_height`; the editor scrolls past that height. Use
+`Editor.declare` to keep line breaks when the native editor loses focus.
+`View.field` converts them to spaces.
 
 ```blood
-let spec = s.entry.spec(mut v, ui.Style {})
-v.field("entry", "Message", s.entry.display(), spec) { move value => .Changed { value: move value } }
+s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
-In the event callback, pass the field id, event and payload to
-`model.entry.receive(id, ev, text)` before normal routing. Invalidate the
-scene on true. On `EV_SUBMIT`, check the id and revision in the first two
+Pass the field name to `declare`. For a different empty-field example, set
+`Editor.placeholder` (for example, `"At least 12 characters"`) and keep
+`"Password"` as the label. Android exposes the name even when the example
+is visible. An empty placeholder uses the label as before.
+
+Before normal routing, call `model.entry.receive_checked(id, ev, text)`.
+Invalidate the scene on `.Applied`. A `.Conflict { revision, value, selection }`
+is a whole keyboard snapshot based on an older app revision of this field.
+The app's current value stays intact. Compare with the saved base revision
+before deciding what to keep. Use `entry.set` for a resolved value and
+invalidate the scene. Android restarts composition on the new revision.
+Selection changes can repeat the same text, so never append the snapshot
+blindly. The boolean `receive` helper returns true only for `.Applied`
+and discards conflicts.
+
+On `EV_SUBMIT`, check the id and revision in the first two
 little-endian u64s of the payload, then use the model's current value.
 `ev.a` is 0 for Done, 1 for Next, 2 for Send or 3 for Ctrl+Enter on a
 newline field. Next also sends Tab. Call `entry.set(move value, anchor, caret)`
@@ -258,6 +305,10 @@ saving passwords. Android handles composition, selection handles and clipboard
 shortcuts in the focused field. The Activity keeps its own Back callbacks.
 
 ### Screen readers
+
+Call `v.describe_heading()` immediately after `v.text(...)` or `v.text_box(...)`
+to make that text a TalkBack heading. It keeps the same key, style and
+named actions. It has no default click action.
 
 `BloodView` listens for Android accessibility services. `EV_ACCESS` sets
 `ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.

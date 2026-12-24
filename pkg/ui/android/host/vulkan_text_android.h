@@ -56,6 +56,7 @@ typedef struct BloodVkText BloodVkText;
 
 typedef struct BloodVkTextVk {
     VkDevice device;
+    bool encoded;
     VkPhysicalDeviceMemoryProperties mem_props;
 #define BLOOD_VK_TEXT_FIELD(s) PFN_vk##s s;
     BLOOD_VK_TEXT_FNS(BLOOD_VK_TEXT_FIELD)
@@ -105,12 +106,13 @@ BLOOD_VK_INTERNAL void blood_vk_text_destroy(BloodVkText *vt, bool safe_to_destr
 BLOOD_VK_INTERNAL bool blood_vk_text_rebuild_pipeline(
     BloodVkText *vt,
     VkRenderPass render_pass,
+    bool encoded,
     bool *out_device_lost);
 
-// Update the display scale (px/dp). Triggers an atlas clear and dirty-range reset when
-// the scale changes.
 struct BloodAndroidFonts;
 BLOOD_VK_INTERNAL void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts);
+// Update the display scale (px/dp). Triggers an atlas clear and dirty-range reset when
+// the scale changes.
 BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale);
 
 // Shape `runs` into `frame_idx`'s vertex buffer and stage any pending dirty atlas rows.
