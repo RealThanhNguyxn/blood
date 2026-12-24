@@ -864,7 +864,7 @@ priv fn hash_worktree_entry(
                 // SimFs/MemFs symlink refusal and `stat_fd` rejection of non-regular descriptors
                 // other than directories (directories return IoKind.IsDir) also return IoKind.Invalid
                 // until std.sys.Fs distinguishes them; SystemFs symlink refusal propagates the open
-                // error (for example IoKind.Other with code ELOOP on POSIX and Windows) as IoError.
+                // error (for example IoKind.Other with code ELOOP on POSIX and Windows file symlinks) as IoError.
                 std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail git.Error.ObjectTooLarge { size: MAX_WORKTREE_FILE },
                 _ => ?,
             }
@@ -888,7 +888,7 @@ priv fn deleted_worktree_entry(ix: git.index.Index, idx: u64) -> Option<FileDiff
 
 /// Compares one stage-0 index entry at an already-constructed `abs_path` against the working tree,
 /// using stat-cache fast-path with racy-git protection (`index_mtime_s`). Allocates no relative
-/// path string when the entry is clean. Callers are responsible for verifying every parent
+/// path string when the entry is clean. Callers are responsible for validating the relative path and verifying every parent
 /// directory below `repo.root` is a real non-symlink directory (or calling
 /// `check_worktree_entry`); this leaf check uses `lstat` and reads regular files with
 /// `read_regular_bounded_nofollow`.
@@ -986,7 +986,7 @@ pub fn check_worktree_entry_at(
 
 /// Whether `raw_rel` is a safe worktree-relative path: non-empty, no NUL byte, every
 /// `'/'`-delimited segment accepted by `raw_tree_name_safe` (rejecting empty, `.`, `..`, and
-/// `.git`), and no backslash or colon anywhere when `flavor` is `.Windows`.
+/// exact `.git`), and no backslash or colon anywhere when `flavor` is `.Windows`.
 priv fn worktree_rel_safe(raw_rel: [u8], flavor: std.path.PathFlavor) -> bool {
     if raw_rel.len() == 0 { return false }
     if std.bytes.find_byte(raw_rel, 0, raw_rel.len(), 0) < raw_rel.len() { return false }
@@ -1044,9 +1044,9 @@ priv fn check_worktree_entry_below(
     if root.len() == 0 || !worktree_rel_safe(raw_rel, flavor) {
         return deleted_worktree_entry(ix, idx)
     }
-    let slash: Option<u64> = std.bytes.rfind_byte(rel, '/')
-    let parent_len: u64 = match slash { .Some(i) => i, .None => 0 }
-    let parent: str = rel[0..parent_len].clone()
+    let slash = std.bytes.rfind_byte(rel, '/')
+    let parent_len = slash.unwrap_or(0)
+    let parent = rel[0..parent_len].clone()
     let cache_hit: bool = match verified_parent { .Some(p) => p == parent, .None => false }
     if !cache_hit {
         if parent.len() > 0 && !worktree_parents_real(root, rel, flavor)? {
@@ -1070,16 +1070,17 @@ pub fn check_worktree_entry(
     if repo.bare || repo.root.len() == 0 { return .None }
     let .Some(e) = ix.entry(idx) else { return .None }
     if !e.stage0() || e.skip_worktree() { return .None }
-    let raw_rel: [u8] = e.path(ix)
-    let flavor: std.path.PathFlavor = std.path.host_flavor()
-    let rel: str = std.text.from_utf8_lossy(raw_rel)
-    let abs: str = std.path.join_in(flavor, repo.root, rel)
+    let raw_rel = e.path(ix)
+    let flavor = std.path.host_flavor()
+    let rel = std.text.from_utf8_lossy(raw_rel)
+    let abs = std.path.join_in(flavor, repo.root, rel)
     let verified_parent: Option<str> = .None
     check_worktree_entry_below(repo.root, rel, raw_rel, flavor, abs, ix, idx, index_mtime_s, mut verified_parent)?
 }
 
 /// Diffs stage-0 entries in `ix` (parsed with `include_oids: true`) against the working tree.
 /// `max_entries` does not apply here because index entries are already bounded by the parsed index.
+/// Returns an empty list when `repo.bare || repo.root.len() == 0`.
 pub fn diff_index_to_worktree(
     repo: git.Repo, ix: git.index.Index, options: TreeDiffOptions,
 ) -> Vec<FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
@@ -1096,8 +1097,8 @@ pub fn diff_index_to_worktree(
     for i in 0u64..ix.len() {
         let .Some(e) = ix.entry(i) else { continue }
         if !e.stage0() || e.skip_worktree() { continue }
-        let raw_rel: [u8] = e.path(ix)
-        let rel: str = std.text.from_utf8_lossy(raw_rel)
+        let raw_rel = e.path(ix)
+        let rel = std.text.from_utf8_lossy(raw_rel)
         if has_prefix && !matches_prefix(rel, options.prefix) { continue }
         if is_win {
             let abs: str = std.path.join_in(flavor, repo.root, rel)
@@ -1108,13 +1109,7 @@ pub fn diff_index_to_worktree(
             std.text.clear(mut path_scratch)
             std.text.push(mut path_scratch, repo.root)
             std.text.push_byte(mut path_scratch, '/')
-            let utf8_ok: bool = try {
-                std.text.push_utf8(mut path_scratch, raw_rel)?
-                true
-            } catch { std.Malformed { .. } => false }
-            if !utf8_ok {
-                std.text.push(mut path_scratch, std.text.from_utf8_lossy(raw_rel))
-            }
+            path_scratch.push(rel)
             if check_worktree_entry_below(repo.root, rel, raw_rel, flavor, path_scratch, ix, i, index_mtime_s, mut verified_parent)? is .Some(fd) {
                 out.push(fd)
             }
