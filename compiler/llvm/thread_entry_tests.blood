@@ -51,7 +51,7 @@ test "blood_rt_thread_entry hooks are registered, sorted, and emit hidden bare P
     }
 }
 
-test "Thread.spawn task-packet layout packs u64 and Closure by value (not Fn) and zero-cap env is null" {
+test "Thread.spawn task-packet layout packs u64, Closure, and Fn by value and zero-cap env is null" {
     let m = empty_module()
     m.refs = [tcallee(0xC2C), tcallee(0xC2D), tcallee(0xC2E)]
     // 0: Unit, 1: u64, 2: (move u64) -> u64, 3: fn(move u64) -> u64, 4: () -> ()
@@ -121,12 +121,12 @@ test "Thread.spawn task-packet layout packs u64 and Closure by value (not Fn) an
         assert sz0 == 8u64 && al0 == 8u64 && !ptr0
         assert sz1 == 16u64 && al1 == 8u64 && !ptr1
 
-        // Plain `fn` (BirTypeNode.Fn) has owns_buf == true, so both backends capture it by pointer.
+        // Capture-free `fn` (BirTypeNode.Fn) is non-owning (owns_buf == false), so both backends pack it by value.
         let fn_abi = for_function(m, mut memo.abi, fn_wrapper)
         let fn_layout = plan_task_packet_layout(m, mut memo.abi, fn_wrapper, fn_abi, 1u64)?
-        assert fn_layout.caps.len() == 1u64 && fn_layout.caps[0].kind is .Ptr
-        let (_, _, fn_ptr) = native_capture(m, mut memo.abi, fn_wrapper.params[0], fn_abi.params[0], true)?
-        assert fn_ptr
+        assert fn_layout.caps.len() == 1u64 && fn_layout.caps[0].kind is .Plain { size: 16u64, align: 8u64, pkt_align: 8u64 }
+        let (fn_sz, fn_al, fn_ptr) = native_capture(m, mut memo.abi, fn_wrapper.params[0], fn_abi.params[0], true)?
+        assert fn_sz == 16u64 && fn_al == 8u64 && !fn_ptr
     }
 
     // A zero-capture MakeStackFn for `(move u64) -> u64` stores a null env pointer.

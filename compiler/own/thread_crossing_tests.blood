@@ -250,7 +250,7 @@ test "cx_thread_spawn restricts wrapper shape, capture modes, locals, and cell p
     let _ = blood.put(mut g_inl.closures, blood.Ordinal.of<blood.ClosureId>(0), move cl_inl)?
     assert sct_worker_is(judge_thread_crossing(g_inl, env, [.None])?, .DetachedCapture)
 
-    // Disallowed formal captures: TyNode.Fn (ByPtr), forwards_fails closure, Mut binder, u64 param, lifted graph.
+    // Disallowed formal captures: TyNode.Fn, forwards_fails closure, Mut binder, u64 param, lifted graph.
     assert sct_worker_is(judge_thread_crossing(thread_spawn_cfg(5, .View, 0, .View, [blood.Ordinal.of(2)], [.View], thread_unit_body(), 2, 1, .Exact), env, [.None])?, .DetachedCapture)
     assert sct_worker_is(judge_thread_crossing(thread_spawn_cfg(4, .View, 0, .View, [blood.Ordinal.of(2)], [.View], thread_unit_body(), 2, 1, .Exact), env, [.None])?, .DetachedCapture)
     assert sct_worker_is(judge_thread_crossing(thread_spawn_cfg(3, .Mut, 0, .View, [blood.Ordinal.of(2)], [.View], thread_unit_body(), 2, 1, .Exact), env, [.None])?, .DetachedCapture)
