@@ -19,8 +19,7 @@ priv const WANG_QUAD_COEFF: f64 = 1.0 / (4.0 * FLATTEN_TOLERANCE)
 priv const WANG_CUBIC_COEFF: f64 = 3.0 / (4.0 * FLATTEN_TOLERANCE)
 priv const VERTEX_DEDUP_EPS_SQ: f64 = 1.0e-10
 priv const COLLINEAR_MIN_TOLERANCE: f64 = 1.0e-12
-priv const COLLINEAR_ULP_FACTOR: f64 = 32.0
-priv const AREA_ERROR_ULP_FACTOR: f64 = 32.0
+priv const ROUNDING_ULP_FACTOR: f64 = 32.0
 
 // Clean-room parametric stem darkening grounded in published CFF stem-darkening magnitudes:
 // ramps from 0 at 0 ppem to full per-side radius at 8 ppem, holds through 18 ppem, and tapers
@@ -77,9 +76,6 @@ pub struct Placement {
 }
 
 @derive(Copy)
-priv enum FlattenSink.Mode { Segments, Contours }
-
-@derive(Copy)
 priv enum FlattenSink.State { Closed, Open }
 
 @derive(Copy)
@@ -114,7 +110,6 @@ priv struct ContourSpan {
 priv struct RingMetrics {
     priv area2: f64,
     priv area_error: f64,
-    priv max_coord: f64,
 }
 
 @derive(Copy)
@@ -126,14 +121,14 @@ priv struct IsotropicEdge {
     priv length: f64,
 }
 
-/// Flattening `OutlineSink` that scales Y-up font units into Y-down `f64` pixel space and reuses
-/// its owned segment and contour buffers across calls.
+/// Flattening `OutlineSink` that scales Y-up font units into Y-down `f64` pixel space, collects
+/// closed contours (skipping only exact consecutive duplicates), and reuses its owned contour and
+/// segment buffers across calls.
 priv struct FlattenSink {
     priv pixels_per_em: f64,
     priv units_per_em: f64,
     priv phase_numerator: f64,
     priv x_denominator: f64,
-    priv mode: FlattenSink.Mode,
     priv state: FlattenSink.State,
     priv start: Point2,
     priv current: Point2,
@@ -209,7 +204,6 @@ pub fn Rasterizer.new() -> Rasterizer {
             units_per_em: 1.0,
             phase_numerator: 0.0,
             x_denominator: SUBPIXEL_PHASE_DENOMINATOR.to_f64(),
-            mode: .Segments,
             state: .Closed,
             start: origin,
             current: origin,
@@ -264,7 +258,6 @@ priv fn reset_flatten_sink(
     pixels_per_em: f64,
     units_per_em: f64,
     subpixel_phase_x: u8,
-    mode: FlattenSink.Mode,
 ) {
     let origin = Point2 { x: 0.0, y: 0.0 }
     let phase_denominator = SUBPIXEL_PHASE_DENOMINATOR.to_f64()
@@ -272,7 +265,6 @@ priv fn reset_flatten_sink(
     sink.units_per_em = units_per_em
     sink.phase_numerator = subpixel_phase_x.to_f64() * units_per_em
     sink.x_denominator = phase_denominator * units_per_em
-    sink.mode = mode
     sink.state = .Closed
     sink.start = origin
     sink.current = origin
@@ -304,28 +296,10 @@ priv fn FlattenSink.map_point(mut sink: FlattenSink, x: f32, y: f32) -> Option<P
 }
 
 @inline
-priv fn FlattenSink.reserve(mut sink: FlattenSink, extra: u64) {
-    match sink.mode {
-        .Segments => sink.segments.reserve(extra),
-        .Contours => sink.vertices.reserve(extra),
-    }
-}
-
-@inline
 priv fn FlattenSink.push_step(mut sink: FlattenSink, p: Point2) {
-    let prev = sink.current
-    match sink.mode {
-        .Segments => {
-            if p.y != prev.y {
-                sink.segments.push(LineSegment { x0: prev.x, y0: prev.y, x1: p.x, y1: p.y })
-            }
-        }
-        .Contours => {
-            let last = sink.vertices[sink.vertices.len() - 1]
-            if !points_close(last, p) {
-                sink.vertices.push(p)
-            }
-        }
+    let last = sink.vertices[sink.vertices.len() - 1]
+    if p.x != last.x || p.y != last.y {
+        sink.vertices.push(p)
     }
     sink.current = p
 }
@@ -352,22 +326,20 @@ priv fn FlattenSink.close_contour(mut sink: FlattenSink) {
     if sink.error is .Some(_) {
         return
     }
-    if sink.mode is .Contours {
-        let contour_start = sink.contour_start.to_u64()
-        let first = sink.vertices[contour_start]
-        while sink.vertices.len() > contour_start + 1 {
-            let last = sink.vertices[sink.vertices.len() - 1]
-            if !points_close(last, first) {
-                break
-            }
-            sink.vertices.truncate(sink.vertices.len() - 1)
+    let contour_start = sink.contour_start.to_u64()
+    let first = sink.vertices[contour_start]
+    while sink.vertices.len() > contour_start + 1 {
+        let last = sink.vertices[sink.vertices.len() - 1]
+        if last.x != first.x || last.y != first.y {
+            break
         }
-        let end = sink.vertices.len()
-        if end - contour_start >= 3 {
-            sink.contours.push(ContourSpan { start: sink.contour_start, end: end.to_u32() })
-        } else {
-            sink.vertices.truncate(contour_start)
-        }
+        sink.vertices.truncate(sink.vertices.len() - 1)
+    }
+    let end = sink.vertices.len()
+    if end - contour_start >= 3 {
+        sink.contours.push(ContourSpan { start: sink.contour_start, end: end.to_u32() })
+    } else {
+        sink.vertices.truncate(contour_start)
     }
 }
 
@@ -388,17 +360,9 @@ priv fn wang_steps(m2: f64, coeff: f64, remaining: u32) -> Option<u32> {
     .Some(nf.to_u32())
 }
 
-/// Linear interpolation for `t` in `[0.0, 1.0]` and finite `a, b` (with `|b - a|` finite).
-/// Preserves `a == b` bit-exactly and always stays within `[min(a, b), max(a, b)]` (for
-/// `t > 0.5`, `1.0 - t` is exact by Sterbenz's lemma and both branches step at most halfway).
-@inline
-priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
-    if t <= 0.5 { a + (b - a) * t } else { b + (a - b) * (1.0 - t) }
-}
-
 @inline
 priv fn lerp_point(a: Point2, b: Point2, t: f64) -> Point2 {
-    Point2 { x: lerp_f64(a.x, b.x, t), y: lerp_f64(a.y, b.y, t) }
+    Point2 { x: std.f64.lerp(a.x, b.x, t), y: std.f64.lerp(a.y, b.y, t) }
 }
 
 impl OutlineSink for FlattenSink {
@@ -411,10 +375,8 @@ impl OutlineSink for FlattenSink {
         sink.start = p
         sink.current = p
         sink.state = .Open
-        if sink.mode is .Contours {
-            sink.contour_start = sink.vertices.len().to_u32()
-            sink.vertices.push(p)
-        }
+        sink.contour_start = sink.vertices.len().to_u32()
+        sink.vertices.push(p)
     }
 
     fn line_to(mut sink: FlattenSink, x: f32, y: f32) {
@@ -444,7 +406,7 @@ impl OutlineSink for FlattenSink {
             return
         }
         sink.segment_count += steps
-        sink.reserve(steps.to_u64())
+        sink.vertices.reserve(steps.to_u64())
         let step_count = steps.to_f64()
         let i: u32 = 1
         while i < steps {
@@ -488,7 +450,7 @@ impl OutlineSink for FlattenSink {
             return
         }
         sink.segment_count += steps
-        sink.reserve(steps.to_u64())
+        sink.vertices.reserve(steps.to_u64())
         let step_count = steps.to_f64()
         let i: u32 = 1
         while i < steps {
@@ -514,7 +476,7 @@ impl OutlineSink for FlattenSink {
 /// dedup).
 @inline
 priv fn collinear_tolerance(max_coord: f64) -> f64 {
-    std.f64.max(COLLINEAR_MIN_TOLERANCE, COLLINEAR_ULP_FACTOR * std.f64.EPSILON * max_coord)
+    std.f64.max(COLLINEAR_MIN_TOLERANCE, ROUNDING_ULP_FACTOR * std.f64.EPSILON * max_coord)
 }
 
 /// Adds `value` into a Neumaier compensated running sum `(sum, comp)`.
@@ -543,16 +505,14 @@ priv fn emit_ring_segments(ring: [Point2], mut segments: Vec<LineSegment>) {
     }
 }
 
-/// Computes compensated signed double-area, a coordinate-scaled rounding-error bound, and the
-/// maximum coordinate magnitude of a closed contour (`ring.len() >= 3`), anchored at `ring[0]`.
-/// Caller ensures coordinates are bounded by `MAX_OUTLINE_COORDINATE` (`|dx|, |dy| <= 2^27`), so
-/// `dx * dx + dy * dy` and `sum_abs_cross` cannot overflow `f64`.
-priv fn ring_metrics(ring: [Point2]) -> RingMetrics {
+/// Computes compensated signed double-area and a coordinate-scaled rounding-error bound for a
+/// closed contour (`ring.len() >= 3`), anchored at `ring[0]`, using `tolerance` from
+/// `prepare_ring_into`. Caller ensures coordinates are bounded by `MAX_OUTLINE_COORDINATE`
+/// (`|dx|, |dy| <= 2^27`), so `dx * dx + dy * dy` and `sum_abs_cross` cannot overflow `f64`.
+priv fn ring_metrics(ring: [Point2], tolerance: f64) -> RingMetrics {
     let ox = ring[0].x
     let oy = ring[0].y
-    let max_coord = std.f64.max(std.f64.abs(ox), std.f64.abs(oy))
     let prev = ring[1]
-    max_coord = std.f64.max(max_coord, std.f64.max(std.f64.abs(prev.x), std.f64.abs(prev.y)))
     let px = prev.x - ox
     let py = prev.y - oy
     let perimeter = std.f64.sqrt(px * px + py * py)
@@ -562,7 +522,6 @@ priv fn ring_metrics(ring: [Point2]) -> RingMetrics {
     let i: u64 = 2
     while i < ring.len() {
         let cur = ring[i]
-        max_coord = std.f64.max(max_coord, std.f64.max(std.f64.abs(cur.x), std.f64.abs(cur.y)))
         let dx = cur.x - prev.x
         let dy = cur.y - prev.y
         perimeter += std.f64.sqrt(dx * dx + dy * dy)
@@ -580,12 +539,13 @@ priv fn ring_metrics(ring: [Point2]) -> RingMetrics {
         i += 1
     }
     perimeter += std.f64.sqrt(px * px + py * py)
-    // By the shoelace gradient, vertex rounding of O(eps * max_coord) shifts area2 by at most
-    // O(eps * max_coord * perimeter) independent of vertex count; 32 * eps leaves headroom for
-    // combined scale/phase mapping, de Casteljau evaluation, and compensated summation.
-    let error_scale = max_coord * perimeter + sum_abs_cross
-    let area_error = AREA_ERROR_ULP_FACTOR * std.f64.EPSILON * error_scale
-    RingMetrics { area2: area_sum + area_comp, area_error, max_coord }
+    // `tolerance = collinear_tolerance(max_coord) >= 32 * eps * max_coord` from
+    // `prepare_ring_into`, so `tolerance * perimeter` covers both O(eps * max_coord) vertex
+    // rounding (by the shoelace gradient, independent of vertex count) and any <= tolerance vertex
+    // shift from collinear stripping, while `32 * eps * sum_abs_cross` covers cross-product and
+    // compensated-summation rounding.
+    let area_error = tolerance * perimeter + ROUNDING_ULP_FACTOR * std.f64.EPSILON * sum_abs_cross
+    RingMetrics { area2: area_sum + area_comp, area_error }
 }
 
 /// Returns the maximum coordinate magnitude of a non-empty contour.
@@ -700,9 +660,9 @@ priv fn strip_collinear_into(ring: [Point2], tolerance: f64, mut out: Vec<Point2
 }
 
 /// Rejects collinear contours (`ring.len() >= 3`) and strips forward-collinear vertices into
-/// `simplified`, returning `.Some(head)` for the active slice `simplified[head..simplified.len()]`
-/// when at least 3 vertices survive.
-priv fn prepare_ring_into(ring: [Point2], mut simplified: Vec<Point2>) -> Option<u64> {
+/// `simplified`, returning `.Some((head, tolerance))` for the active slice
+/// `simplified[head..simplified.len()]` when at least 3 vertices survive.
+priv fn prepare_ring_into(ring: [Point2], mut simplified: Vec<Point2>) -> Option<(u64, f64)> {
     let tolerance = collinear_tolerance(ring_max_coord(ring))
     if ring_is_collinear(ring, tolerance) {
         return .None
@@ -712,7 +672,49 @@ priv fn prepare_ring_into(ring: [Point2], mut simplified: Vec<Point2>) -> Option
     if simplified.len() - head < 3 {
         return .None
     }
-    .Some(head)
+    .Some((head, tolerance))
+}
+
+/// Compacts `ring[head..ring.len()]` in place, keeping `ring[head]` and dropping consecutive
+/// vertices (including the wrap-around tail against `ring[head]`) closer than `1e-5` px. Caller
+/// ensures `ring.len() - head >= 3`. Returns `true` when at least one vertex was removed.
+priv fn dedup_close_in_place(head: u64, mut ring: Vec<Point2>) -> bool {
+    let end = ring.len()
+    let write = head + 1
+    let read = head + 1
+    while read < end {
+        let point = ring[read]
+        if !points_close(ring[write - 1], point) {
+            ring[write] = point
+            write += 1
+        }
+        read += 1
+    }
+    let first = ring[head]
+    while write > head + 1 && points_close(ring[write - 1], first) {
+        write -= 1
+    }
+    let shrunk = write < end
+    ring.truncate(write)
+    shrunk
+}
+
+/// Prepares `ring` (`ring.len() >= 3`) for dilation into `simplified`: strips forward-collinear
+/// vertices before near-duplicate (`< 1e-5` px) deduplication so subdivisions near a corner or the
+/// `ring[0]` seam cannot drop the corner, then re-checks length and collinearity when deduplication
+/// shrinks the ring. Every surviving consecutive pair (including wrap-around) has `!points_close`.
+priv fn prepare_dilate_ring_into(
+    ring: [Point2],
+    mut simplified: Vec<Point2>,
+) -> Option<(u64, f64)> {
+    let .Some((head, tolerance)) = prepare_ring_into(ring, mut simplified) else { return .None }
+    if dedup_close_in_place(head, mut simplified) {
+        let end = simplified.len()
+        if end - head < 3 || ring_is_collinear(simplified.view_of()[head..end], tolerance) {
+            return .None
+        }
+    }
+    .Some((head, tolerance))
 }
 
 /// Unit tangent, outward unit normal, and length of a deduplicated edge (`|b - a| >= 1e-5`) in
@@ -819,20 +821,38 @@ priv fn dilate_ring_into(
     emit_ring_segments(dilated.view_of(), mut segments)
 }
 
-/// Offsets closed, deduplicated contours (`len >= 3`) by `(rx, ry)` using one isotropic-space
-/// winding-number-preserving rule (Chen and McMains 2005) and appends non-horizontal edges to
-/// `segments`. Caller ensures `rx > 0.0` and `ry > 0.0` (widened from `f32`).
+/// Appends non-horizontal segments for each non-collinear contour after stripping
+/// forward-collinear vertices, rejecting collinear contours (and matching reversed retraced
+/// edges) before lossy `f32` accumulation.
+priv fn emit_contours_into(
+    vertices: [Point2],
+    contours: [ContourSpan],
+    mut simplified: Vec<Point2>,
+    mut segments: Vec<LineSegment>,
+) {
+    for span in contours {
+        let ring = vertices[span.start.to_u64()..span.end.to_u64()]
+        let .Some((head, _)) = prepare_ring_into(ring, mut simplified) else { continue }
+        let end = simplified.len()
+        emit_ring_segments(simplified.view_of()[head..end], mut segments)
+    }
+}
+
+/// Offsets closed contours (`len >= 3`, exact consecutive duplicates removed) by `(rx, ry)` using
+/// one isotropic-space winding-number-preserving rule (Chen and McMains 2005) and appends
+/// non-horizontal edges to `segments`. Caller ensures `rx > 0.0` and `ry > 0.0` (widened from
+/// `f32`).
 ///
 /// Collinear contours are skipped unconditionally, and forward-collinear vertices are stripped
-/// before computing signed-area metrics (also skipping nearly collinear contours that shrink below
-/// 3 vertices) so orientation, degeneracy checks, and offsetting are invariant under straight-edge
-/// subdivision. When total signed area falls within its rounding-error bound, every non-collinear
-/// contour is emitted undilated; otherwise any individual non-collinear contour within its own
-/// error bound (such as a symmetric bowtie) is emitted undilated while the remaining contours are
-/// dilated. Collapsed counters, thin arms, and narrow ink traps retain `|winding| >= 1` and stay
-/// filled while surviving lobes stay open. Because the analytic accumulator integrates signed
-/// winding, overlapping `|winding| >= 2` ribbons inside a partially covered pixel can slightly
-/// over-darken that pixel toward `255`.
+/// before near-duplicate (`< 1e-5` px) deduplication and signed-area metrics (also skipping
+/// contours that shrink below 3 vertices or become collinear after deduplication) so orientation,
+/// degeneracy checks, and offsetting are invariant under straight-edge subdivision. When total
+/// signed area falls within its rounding-error bound, every surviving contour is emitted undilated;
+/// otherwise any individual surviving contour within its own error bound (such as a symmetric
+/// bowtie) is emitted undilated while the remaining contours are dilated. Collapsed counters, thin
+/// arms, and narrow ink traps retain `|winding| >= 1` and stay filled while surviving lobes stay
+/// open. Because the analytic accumulator integrates signed winding, overlapping `|winding| >= 2`
+/// ribbons inside a partially covered pixel can slightly over-darken that pixel toward `255`.
 priv fn dilate_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
@@ -851,9 +871,11 @@ priv fn dilate_contours_into(
     let total_error: f64 = 0.0
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some(head) = prepare_ring_into(ring, mut simplified) else { continue }
+        let .Some((head, tolerance)) = prepare_dilate_ring_into(ring, mut simplified) else {
+            continue
+        }
         let end = simplified.len()
-        let metrics = ring_metrics(simplified.view_of()[head..end])
+        let metrics = ring_metrics(simplified.view_of()[head..end], tolerance)
         let (next_sum, next_comp) = neumaier_add(total_sum, total_comp, metrics.area2)
         total_sum = next_sum
         total_comp = next_comp
@@ -863,7 +885,7 @@ priv fn dilate_contours_into(
     if std.f64.abs(total_area) <= total_error {
         for span in contours {
             let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-            let .Some(head) = prepare_ring_into(ring, mut simplified) else { continue }
+            let .Some((head, _)) = prepare_dilate_ring_into(ring, mut simplified) else { continue }
             let end = simplified.len()
             emit_ring_segments(simplified.view_of()[head..end], mut segments)
         }
@@ -872,16 +894,17 @@ priv fn dilate_contours_into(
     let sign: f64 = if total_area > 0.0 { 1.0 } else { -1.0 }
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some(head) = prepare_ring_into(ring, mut simplified) else { continue }
+        let .Some((head, tolerance)) = prepare_dilate_ring_into(ring, mut simplified) else {
+            continue
+        }
         let end = simplified.len()
         let active = simplified.view_of()[head..end]
-        let metrics = ring_metrics(active)
+        let metrics = ring_metrics(active, tolerance)
         if std.f64.abs(metrics.area2) <= metrics.area_error {
             // Preserve symmetric bowties undilated and let retraced paths cancel to zero ink.
             emit_ring_segments(active, mut segments)
             continue
         }
-        let tolerance = collinear_tolerance(metrics.max_coord)
         dilate_ring_into(
             active,
             rx,
@@ -895,9 +918,9 @@ priv fn dilate_contours_into(
 }
 
 /// Computes the tight integer Y-down bounding box of `segments`. Caller ensures every segment
-/// coordinate is finite and bounded by `MAX_OUTLINE_COORDINATE` (`2^26`; de Casteljau `lerp_f64`
-/// keeps flattened curve points within the control-point coordinate bounds), so `floor(min_x)` and
-/// `floor(min_y)` always fit in `i32`.
+/// coordinate is finite and bounded by `MAX_OUTLINE_COORDINATE` (`2^26`; de Casteljau
+/// `std.f64.lerp` keeps flattened curve points within the control-point coordinate bounds), so
+/// `floor(min_x)` and `floor(min_y)` always fit in `i32`.
 priv fn compute_placement(segments: [LineSegment]) -> Placement fails { Error } {
     if segments.is_empty() {
         return Placement { left: 0, top: 0, width: 0, height: 0 }
@@ -1162,9 +1185,9 @@ priv fn raster_finish(mut accum: [f32], mut out: [u8], w: u64, h: u64) -> bool {
     any_ink
 }
 
-/// Closes the active contour on `rasterizer.sink`, optionally dilates collected contours by
-/// `(rx, ry)` (caller ensures `rx > 0.0` and `ry > 0.0` in `.Contours` mode), and rasterizes the
-/// resulting segments into `out`.
+/// Closes the active contour on `rasterizer.sink`, dilates collected contours by `(rx, ry)` when
+/// both radii are strictly positive (widened from `f32`) or emits simplified non-collinear contours
+/// undilated otherwise, and rasterizes the resulting segments into `out`.
 priv fn rasterize_collected_into(
     mut rasterizer: Rasterizer,
     rx: f64,
@@ -1175,7 +1198,9 @@ priv fn rasterize_collected_into(
     if rasterizer.sink.error is .Some(err) {
         fail err
     }
-    if rasterizer.sink.mode is .Contours {
+    // Skip dilation when either radius is zero (including subnormal ppem where ry underflows to
+    // 0.0 while rx stays positive) so isotropic scaling never divides by zero.
+    if rx > 0.0 && ry > 0.0 {
         dilate_contours_into(
             rasterizer.sink.vertices.view_of(),
             rasterizer.sink.contours.view_of(),
@@ -1185,6 +1210,13 @@ priv fn rasterize_collected_into(
             mut rasterizer.dilated,
             mut rasterizer.sink.segments,
         )?
+    } else {
+        emit_contours_into(
+            rasterizer.sink.vertices.view_of(),
+            rasterizer.sink.contours.view_of(),
+            mut rasterizer.simplified,
+            mut rasterizer.sink.segments,
+        )
     }
     let placement = compute_placement(rasterizer.sink.segments.view_of())?
     if placement.width == 0 || placement.height == 0 {
@@ -1252,20 +1284,7 @@ pub fn Rasterizer.rasterize_into(
         .Smoothed => stem_darkening_radius(options.pixels_per_em, options.ink_luminance),
         .Crisp => (0.0, 0.0),
     }
-    // Skip dilation when either radius is zero (including subnormal ppem where ry underflows to
-    // 0.0 while rx stays positive) so isotropic scaling never divides by zero.
-    let collect_mode: FlattenSink.Mode = if rx == 0.0 || ry == 0.0 {
-        .Segments
-    } else {
-        .Contours
-    }
-    reset_flatten_sink(
-        mut rasterizer.sink,
-        pixels_per_em,
-        units_per_em,
-        options.subpixel_phase_x,
-        collect_mode,
-    )
+    reset_flatten_sink(mut rasterizer.sink, pixels_per_em, units_per_em, options.subpixel_phase_x)
     face.outline_into(glyph, mut rasterizer.outline, mut rasterizer.sink)?
     rasterize_collected_into(mut rasterizer, rx.to_f64(), ry.to_f64(), mut out)?
 }

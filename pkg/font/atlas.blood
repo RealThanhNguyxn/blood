@@ -88,34 +88,35 @@ priv fn skyline_reset(mut nodes: Vec<Atlas.SkylineNode>, width: u32) {
     nodes.push(Atlas.SkylineNode { x: 0, y: 0, width })
 }
 
-/// Doubles `cur` until it reaches `need`, clamped to `max_h`.
-/// Caller ensures `1 <= cur <= max_h <= MAX_DIMENSION_PIXELS` and `need <= max_h`.
-priv fn grown_height(cur: u16, need: u32, max_h: u16) -> u16 {
-    let limit = max_h.to_u32()
-    let h = cur.to_u32()
-    while h < need {
-        h = std.num.min(h * 2, limit)
+/// Doubles `current` until it reaches `need`, clamped to `max_height`.
+/// Caller ensures `1 <= current <= max_height <= MAX_DIMENSION_PIXELS` and `need <= max_height`.
+priv fn grown_height(current: u16, need: u32, max_height: u16) -> u16 {
+    let limit = max_height.to_u32()
+    let height = current.to_u32()
+    while height < need {
+        height = std.num.min(height * 2, limit)
     }
-    h.to_u16()
+    height.to_u16()
 }
 
-/// Returns the lowest `y` at which a `pw x ph` rectangle fits within `atlas_w x atlas_h` starting
-/// at node `index`, or `.None` if it does not fit. Caller ensures `index < nodes.len()` and
-/// `nodes` contiguously partitions `[0, atlas_w)` with positive widths, so `x + pw <= atlas_w`
-/// guarantees the walk finishes before `nodes.len()`.
+/// Returns the lowest `y` at which a `padded_width x padded_height` rectangle fits within
+/// `atlas_width x atlas_height` starting at node `index`, or `.None` if it does not fit. Caller
+/// ensures `index < nodes.len()` and `nodes` contiguously partitions `[0, atlas_width)` with
+/// positive widths, so `x + padded_width <= atlas_width` guarantees the walk finishes before
+/// `nodes.len()`.
 priv fn skyline_fit(
     nodes: [Atlas.SkylineNode],
     index: u64,
-    pw: u32,
-    ph: u32,
-    atlas_w: u32,
-    atlas_h: u32,
+    padded_width: u32,
+    padded_height: u32,
+    atlas_width: u32,
+    atlas_height: u32,
 ) -> Option<u32> {
     let x = nodes[index].x
-    if x + pw > atlas_w {
+    if x + padded_width > atlas_width {
         return .None
     }
-    let width_left = pw
+    let width_left = padded_width
     let i = index
     let y = nodes[index].y
     while width_left > 0 {
@@ -123,7 +124,7 @@ priv fn skyline_fit(
         if node.y > y {
             y = node.y
         }
-        if y + ph > atlas_h {
+        if y + padded_height > atlas_height {
             return .None
         }
         if node.width >= width_left {
@@ -136,30 +137,34 @@ priv fn skyline_fit(
     .Some(y)
 }
 
-/// Finds the bottom-left best fit: lowest `y + ph`, then narrowest starting node `width`, then
-/// earliest node index. Caller ensures `pw <= atlas_w` and `atlas_w, atlas_h <= 4096`.
+/// Finds the bottom-left best fit: lowest `y + padded_height`, then narrowest starting node
+/// `width`, then earliest node index. Caller ensures `padded_width <= atlas_width` and
+/// `atlas_width, atlas_height <= 4096`.
 priv fn skyline_best_fit(
     nodes: [Atlas.SkylineNode],
-    pw: u32,
-    ph: u32,
-    atlas_w: u32,
-    atlas_h: u32,
+    padded_width: u32,
+    padded_height: u32,
+    atlas_width: u32,
+    atlas_height: u32,
 ) -> Option<Atlas.SkylineFit> {
-    if ph > atlas_h {
+    if padded_height > atlas_height {
         return .None
     }
     let best: Option<Atlas.SkylineFit> = .None
     let best_top: u32 = 0
-    let best_w: u32 = 0
+    let best_width: u32 = 0
     let i: u64 = 0
     while i < nodes.len() {
-        if skyline_fit(nodes, i, pw, ph, atlas_w, atlas_h) is .Some(y) {
-            let top = y + ph
-            let nw = nodes[i].width
-            if (best is .None) || top < best_top || (top == best_top && nw < best_w) {
+        let fitted_y = skyline_fit(
+            nodes, i, padded_width, padded_height, atlas_width, atlas_height,
+        )
+        if fitted_y is .Some(y) {
+            let top = y + padded_height
+            let node_width = nodes[i].width
+            if (best is .None) || top < best_top || (top == best_top && node_width < best_width) {
                 best = .Some(Atlas.SkylineFit { index: i, x: nodes[i].x, y })
                 best_top = top
-                best_w = nw
+                best_width = node_width
             }
         }
         i += 1
@@ -174,23 +179,28 @@ priv fn skyline_insert(
     index: u64,
     x: u32,
     y: u32,
-    pw: u32,
-    ph: u32,
+    padded_width: u32,
+    padded_height: u32,
 ) {
     try {
-        nodes.insert_copy(index, Atlas.SkylineNode { x, y: y + ph, width: pw })?
-        let end_x = x + pw
+        let inserted = Atlas.SkylineNode { x, y: y + padded_height, width: padded_width }
+        nodes.insert_copy(index, inserted)?
+        let end_x = x + padded_width
         let j = index + 1
         while j < nodes.len() {
-            let cur = nodes[j]
-            if cur.x >= end_x {
+            let current = nodes[j]
+            if current.x >= end_x {
                 break
             }
-            let shrink = end_x - cur.x
-            if cur.width <= shrink {
+            let shrink = end_x - current.x
+            if current.width <= shrink {
                 let _ = nodes.remove_copy(j)?
             } else {
-                nodes[j] = Atlas.SkylineNode { x: end_x, y: cur.y, width: cur.width - shrink }
+                nodes[j] = Atlas.SkylineNode {
+                    x: end_x,
+                    y: current.y,
+                    width: current.width - shrink,
+                }
                 break
             }
         }
@@ -219,11 +229,11 @@ priv fn commit_page_fit(
     fit: Atlas.SkylineFit,
     width: u16,
     height: u16,
-    pw: u32,
-    ph: u32,
+    padded_width: u32,
+    padded_height: u32,
     frame: u64,
 ) -> Atlas.Region {
-    skyline_insert(mut page.nodes, fit.index, fit.x, fit.y, pw, ph)
+    skyline_insert(mut page.nodes, fit.index, fit.x, fit.y, padded_width, padded_height)
     page.last_used_frame = std.num.max(page.last_used_frame, frame)
     Atlas.Region {
         page: page_index,
@@ -279,17 +289,17 @@ pub fn Atlas.touch(mut atlas: Atlas, page: u16, frame: u64) {
     if page_index >= atlas.pages.len() {
         return
     }
-    let cur = atlas.pages[page_index].last_used_frame
-    atlas.pages[page_index].last_used_frame = std.num.max(cur, frame)
+    let current = atlas.pages[page_index].last_used_frame
+    atlas.pages[page_index].last_used_frame = std.num.max(current, frame)
 }
 
 /// Clears every existing page's skyline while preserving its allocated `height` and node capacity,
 /// increments each page's `generation` by `1`, and resets `last_used_frame` to `0`.
 pub fn Atlas.reset(mut atlas: Atlas) {
-    let atlas_w = atlas.config.width.to_u32()
+    let atlas_width = atlas.config.width.to_u32()
     let i: u64 = 0
     while i < atlas.pages.len() {
-        skyline_reset(mut atlas.pages[i].nodes, atlas_w)
+        skyline_reset(mut atlas.pages[i].nodes, atlas_width)
         atlas.pages[i].generation += 1
         atlas.pages[i].last_used_frame = 0
         i += 1
@@ -309,22 +319,29 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
         return .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 0, height: 0 })
     }
     let padding = atlas.config.padding.to_u32()
-    let pw = width.to_u32() + padding
-    let ph = height.to_u32() + padding
-    let atlas_w = atlas.config.width.to_u32()
-    let max_h = atlas.config.max_height
-    let max_h32 = max_h.to_u32()
-    if pw > atlas_w || ph > max_h32 {
+    let padded_width = width.to_u32() + padding
+    let padded_height = height.to_u32() + padding
+    let atlas_width = atlas.config.width.to_u32()
+    let max_height = atlas.config.max_height
+    let max_height_u32 = max_height.to_u32()
+    if padded_width > atlas_width || padded_height > max_height_u32 {
         return .None
     }
 
     let i: u64 = 0
     while i < atlas.pages.len() {
-        let cur_h = atlas.pages[i].height.to_u32()
-        let fit_opt = skyline_best_fit(atlas.pages[i].nodes.view_of(), pw, ph, atlas_w, cur_h)
-        if fit_opt is .Some(fit) {
+        let current_height = atlas.pages[i].height.to_u32()
+        let candidate = skyline_best_fit(
+            atlas.pages[i].nodes.view_of(),
+            padded_width,
+            padded_height,
+            atlas_width,
+            current_height,
+        )
+        if candidate is .Some(fit) {
             let placed = commit_page_fit(
-                mut atlas.pages[i], i.to_u16(), fit, width, height, pw, ph, frame,
+                mut atlas.pages[i], i.to_u16(), fit,
+                width, height, padded_width, padded_height, frame,
             )
             return .Some(placed)
         }
@@ -333,15 +350,22 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
 
     i = 0
     while i < atlas.pages.len() {
-        let cur_h = atlas.pages[i].height
-        if cur_h < max_h {
-            let fit_opt = skyline_best_fit(
-                atlas.pages[i].nodes.view_of(), pw, ph, atlas_w, max_h32,
+        let current_height = atlas.pages[i].height
+        if current_height < max_height {
+            let candidate = skyline_best_fit(
+                atlas.pages[i].nodes.view_of(),
+                padded_width,
+                padded_height,
+                atlas_width,
+                max_height_u32,
             )
-            if fit_opt is .Some(fit) {
-                atlas.pages[i].height = grown_height(cur_h, fit.y + ph, max_h)
+            if candidate is .Some(fit) {
+                atlas.pages[i].height = grown_height(
+                    current_height, fit.y + padded_height, max_height,
+                )
                 let placed = commit_page_fit(
-                    mut atlas.pages[i], i.to_u16(), fit, width, height, pw, ph, frame,
+                    mut atlas.pages[i], i.to_u16(), fit,
+                    width, height, padded_width, padded_height, frame,
                 )
                 return .Some(placed)
             }
@@ -351,10 +375,12 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
 
     let origin = Atlas.SkylineFit { index: 0, x: 0, y: 0 }
     if atlas.pages.len() < atlas.config.max_pages.to_u64() {
-        let page_h = grown_height(atlas.config.initial_height, ph, max_h)
+        let page_height = grown_height(atlas.config.initial_height, padded_height, max_height)
         let page_index = atlas.pages.len().to_u16()
-        let fresh = new_page_state(atlas_w, page_h, frame)
-        let placed = commit_page_fit(mut fresh, page_index, origin, width, height, pw, ph, frame)
+        let fresh = new_page_state(atlas_width, page_height, frame)
+        let placed = commit_page_fit(
+            mut fresh, page_index, origin, width, height, padded_width, padded_height, frame,
+        )
         atlas.pages.push(move fresh)
         return .Some(placed)
     }
@@ -371,12 +397,12 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
         i += 1
     }
     let .Some(victim_index) = victim else { return .None }
-    skyline_reset(mut atlas.pages[victim_index].nodes, atlas_w)
+    skyline_reset(mut atlas.pages[victim_index].nodes, atlas_width)
     let victim_height = atlas.pages[victim_index].height
-    atlas.pages[victim_index].height = grown_height(victim_height, ph, max_h)
+    atlas.pages[victim_index].height = grown_height(victim_height, padded_height, max_height)
     atlas.pages[victim_index].generation += 1
     .Some(commit_page_fit(
         mut atlas.pages[victim_index], victim_index.to_u16(), origin,
-        width, height, pw, ph, frame,
+        width, height, padded_width, padded_height, frame,
     ))
 }

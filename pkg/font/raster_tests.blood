@@ -117,7 +117,7 @@ priv fn lcg_next(mut state: u32) -> u32 {
     state
 }
 
-priv fn regions_separated(a: Atlas.Region, b: Atlas.Region, pad: u32) -> bool {
+priv fn regions_separated(a: Atlas.Region, b: Atlas.Region, padding: u32) -> bool {
     if a.page != b.page {
         return true
     }
@@ -125,11 +125,56 @@ priv fn regions_separated(a: Atlas.Region, b: Atlas.Region, pad: u32) -> bool {
     let ay0 = a.y.to_u32()
     let bx0 = b.x.to_u32()
     let by0 = b.y.to_u32()
-    let ax1 = ax0 + a.width.to_u32() + pad
-    let ay1 = ay0 + a.height.to_u32() + pad
-    let bx1 = bx0 + b.width.to_u32() + pad
-    let by1 = by0 + b.height.to_u32() + pad
+    let ax1 = ax0 + a.width.to_u32() + padding
+    let ay1 = ay0 + a.height.to_u32() + padding
+    let bx1 = bx0 + b.width.to_u32() + padding
+    let by1 = by0 + b.height.to_u32() + padding
     ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0
+}
+
+priv fn build_retraced_glyph(
+    anchor_x: [i16],
+    anchor_y: [i16],
+    repeats: u64,
+    tail_x: [i16],
+    tail_y: [i16],
+) -> Vec<u8> {
+    let total_points = anchor_x.len() + repeats * 3 + tail_x.len()
+    let x_values: Vec<i16> = Vec.with_capacity(total_points)
+    let y_values: Vec<i16> = Vec.with_capacity(total_points)
+    let on_curve: Vec<u8> = Vec.with_capacity(total_points)
+    let i: u64 = 0
+    while i < anchor_x.len() {
+        x_values.push(anchor_x[i])
+        y_values.push(anchor_y[i])
+        on_curve.push(1)
+        i += 1
+    }
+    let anchor_end = (x_values.len() - 1).to_u16()
+    let step: u64 = 0
+    while step < repeats {
+        x_values.push(20_000)
+        y_values.push(0)
+        on_curve.push(1)
+        x_values.push(20_001)
+        y_values.push(-3)
+        on_curve.push(1)
+        x_values.push(20_002)
+        y_values.push(-6)
+        on_curve.push(1)
+        step += 1
+    }
+    i = 0
+    while i < tail_x.len() {
+        x_values.push(tail_x[i])
+        y_values.push(tail_y[i])
+        on_curve.push(1)
+        i += 1
+    }
+    let second_end = (x_values.len() - 1).to_u16()
+    multi_glyph(
+        [anchor_end, second_end], x_values.view_of(), y_values.view_of(), on_curve.view_of(),
+    )
 }
 
 @budget(max_heap_allocs: 0)
@@ -188,12 +233,12 @@ test "rasterizes axis-aligned rectangles with exact subpixel phases and bearings
 
     let phases: [(u8, u8, u8); 3] = [(15, 191, 64), (30, 128, 128), (45, 64, 191)]
     for (phase, want_left, want_right) in phases {
-        let opts = Rasterizer.Options {
+        let options = Rasterizer.Options {
             pixels_per_em: 100.0,
             subpixel_phase_x: phase,
             mode: .Crisp,
         }
-        let p = rasterizer.rasterize_into(face, GlyphId.from_u16(0), opts, mut out)?
+        let p = rasterizer.rasterize_into(face, GlyphId.from_u16(0), options, mut out)?
         assert p == Placement { left: 0, top: -4, width: 5, height: 4 }
         let row: u64 = 0
         while row < 4 {
@@ -261,20 +306,20 @@ test "rasterizes diagonal right triangles and thin subpixel strokes accurately" 
     let face = Face.from_bytes(raw.view_of())?
     let rasterizer = Rasterizer.new()
     let out: Vec<u8> = []
-    let opts = Rasterizer.Options { pixels_per_em: 100.0, mode: .Crisp }
+    let options = Rasterizer.Options { pixels_per_em: 100.0, mode: .Crisp }
 
-    let pt = rasterizer.rasterize_into(face, GlyphId.from_u16(0), opts, mut out)?
+    let pt = rasterizer.rasterize_into(face, GlyphId.from_u16(0), options, mut out)?
     assert pt == Placement { left: 0, top: -12, width: 16, height: 12 }
     let area = ink_sum(out.view_of()).to_f64() / 255.0
     assert std.f64.abs(area - 96.0) < 0.1
     assert partial_pixel_count(out.view_of()) > 10
 
-    let ps = rasterizer.rasterize_into(face, GlyphId.from_u16(1), opts, mut out)?
+    let ps = rasterizer.rasterize_into(face, GlyphId.from_u16(1), options, mut out)?
     assert ps == Placement { left: 0, top: -3, width: 12, height: 3 }
     let shallow_area = ink_sum(out.view_of()).to_f64() / 255.0
     assert std.f64.abs(shallow_area - 18.0) < 0.1
 
-    let p1 = rasterizer.rasterize_into(face, GlyphId.from_u16(2), opts, mut out)?
+    let p1 = rasterizer.rasterize_into(face, GlyphId.from_u16(2), options, mut out)?
     assert p1 == Placement { left: 0, top: -6, width: 1, height: 6 }
     assert ink_sum(out.view_of()) == 6 * 255
 
@@ -284,13 +329,13 @@ test "rasterizes diagonal right triangles and thin subpixel strokes accurately" 
     thin_gs.push(rect_glyph(0, 1, 16, 3))
     let thin_raw = font_from_glyphs(thin_gs, 64)
     let thin_face = Face.from_bytes(thin_raw.view_of())?
-    let thin_opts = Rasterizer.Options { pixels_per_em: 16.0, mode: .Crisp }
+    let thin_options = Rasterizer.Options { pixels_per_em: 16.0, mode: .Crisp }
 
-    let pv = rasterizer.rasterize_into(thin_face, GlyphId.from_u16(0), thin_opts, mut out)?
+    let pv = rasterizer.rasterize_into(thin_face, GlyphId.from_u16(0), thin_options, mut out)?
     assert pv == Placement { left: 0, top: -4, width: 1, height: 4 }
     assert out == [64, 64, 64, 64]
 
-    let ph = rasterizer.rasterize_into(thin_face, GlyphId.from_u16(1), thin_opts, mut out)?
+    let ph = rasterizer.rasterize_into(thin_face, GlyphId.from_u16(1), thin_options, mut out)?
     assert ph == Placement { left: 0, top: -1, width: 4, height: 1 }
     assert out == [128, 128, 128, 128]
 }
@@ -328,7 +373,7 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     let rasterizer = Rasterizer.new()
     let out: Vec<u8> = []
     let k: f32 = 5.522_847_5
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0, .Segments)
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
     OutlineSink.move_to(mut rasterizer.sink, 10.0, 0.0)
     OutlineSink.cubic_to(mut rasterizer.sink, 10.0 - k, 0.0, 0.0, 10.0 - k, 0.0, 10.0)
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 10.0 + k, 10.0 - k, 20.0, 10.0, 20.0)
@@ -344,15 +389,20 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     let area = ink_sum(out.view_of()).to_f64() / 255.0
     assert std.f64.abs(area - std.f64.PI * 100.0) < 4.5
 
-    // Collinear cubic emits one segment; zero-length commands emit none; near-duplicate steps are
-    // deduplicated (placed after cubic_to so the cubic starts at exact (0, 0)); move_to closes.
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0, .Contours)
+    // Collinear cubic emits one segment; exact-duplicate commands emit no extra vertex;
+    // near-duplicate steps (< 1e-5 px, placed after cubic_to so the cubic starts at exact (0, 0))
+    // are kept by FlattenSink and dropped by prepare_dilate_ring_into; move_to closes.
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
     OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
     OutlineSink.line_to(mut rasterizer.sink, 0.0, 0.0)
     assert rasterizer.sink.segment_count == 0
+    assert rasterizer.sink.vertices.len() == 1
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 2.0, 0.0, 4.0, 0.0, 6.0)
     assert rasterizer.sink.segment_count == 1
+    assert rasterizer.sink.vertices.len() == 2
     OutlineSink.line_to(mut rasterizer.sink, 1.0e-6, 6.0)
+    OutlineSink.line_to(mut rasterizer.sink, 1.0e-6, 6.0)
+    assert rasterizer.sink.vertices.len() == 3
     OutlineSink.line_to(mut rasterizer.sink, 6.0, 0.0)
     OutlineSink.line_to(mut rasterizer.sink, 0.0, 1.0e-6)
     // Next move_to implicitly closes the first contour; second contour has < 3 verts so is dropped.
@@ -361,15 +411,27 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     OutlineSink.close(mut rasterizer.sink)
     assert rasterizer.sink.error is .None
     assert rasterizer.sink.contours.len() == 1
-    assert rasterizer.sink.contours[0].start == 0
-    assert rasterizer.sink.contours[0].end == 3
+    let span = rasterizer.sink.contours[0]
+    assert span.start == 0
+    assert span.end == 5
+    assert rasterizer.sink.vertices.len() == 5
+    let simplified: Vec<Point2> = []
+    let .Some((head, _)) = prepare_dilate_ring_into(
+        rasterizer.sink.vertices.view_of()[span.start.to_u64()..span.end.to_u64()],
+        mut simplified,
+    ) else {
+        assert false
+        return
+    }
+    assert simplified.len() - head == 3
 
     // Exceeding remaining MAX_SEGMENTS in cubic_to fails immediately without pushing.
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0, .Segments)
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
     OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
     rasterizer.sink.segment_count = MAX_SEGMENTS - 2
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 100.0, 100.0, 100.0, 100.0, 0.0)
     assert rasterizer.sink.error is .Some(Error { kind: .LimitExceeded, .. })
+    assert rasterizer.sink.vertices.len() == 1
     assert rasterizer.sink.segments.is_empty()
 }
 
@@ -396,7 +458,7 @@ test "keeps flattened quadratic and cubic curves within control-point bounds" {
     // stay strictly on x = 4096.
     let vertical_controls: [(f32, f32); 2] = [(9.0, 1.0), (7.5, 2.5)]
     for (first_y, second_y) in vertical_controls {
-        reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0, .Segments)
+        reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
         OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
         OutlineSink.line_to(mut rasterizer.sink, 0.0, 10.0)
         OutlineSink.line_to(mut rasterizer.sink, 4096.0, 10.0)
@@ -410,7 +472,7 @@ test "keeps flattened quadratic and cubic curves within control-point bounds" {
     }
 
     // Cubic with p0.x = 0 and c1.x = c2.x = p3.x = 4096 stays within [0, 4096].
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0, .Segments)
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
     OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
     OutlineSink.line_to(mut rasterizer.sink, 0.0, 10.0)
     let before_hull = rasterizer.sink.segment_count
@@ -823,6 +885,134 @@ test "keeps smoothing orientation and area error invariant under heavy edge subd
     assert subdivided_mask == base_mask
 }
 
+test "strips near-corner collinear subdivisions before dedup when smoothing" {
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+
+    // 16,384 upem at 0.15625 ppem: 1 font unit = 5 / 524,288 (~9.5367e-6 px < 1e-5 px).
+    // Stripping collinear subdivisions before dedup keeps the exact corner of the retraced L.
+    let small_glyphs: Vec<Vec<u8>> = []
+    small_glyphs.push(simple_glyph(
+        [32_000, 1024, 1024, 1024],
+        [-1024, -1024, -32_000, -1024],
+        [1, 1, 1, 1],
+    ))
+    small_glyphs.push(simple_glyph(
+        [32_000, 1025, 1024, 1024, 1024],
+        [-1024, -1024, -1024, -32_000, -1024],
+        [1, 1, 1, 1, 1],
+    ))
+    small_glyphs.push(simple_glyph(
+        [32_000, 1024, 1024, 1024, 31_999],
+        [-1024, -1024, -32_000, -1024, -1024],
+        [1, 1, 1, 1, 1],
+    ))
+    small_glyphs.push(simple_glyph(
+        [32_000, 1024, 1024, 1024, 1024],
+        [-1024, -1024, -1025, -32_000, -1024],
+        [1, 1, 1, 1, 1],
+    ))
+    let small_bytes = font_from_glyphs(small_glyphs, 16_384)
+    let small_face = Face.from_bytes(small_bytes.view_of())?
+    let small_options = Rasterizer.Options { pixels_per_em: 0.15625, mode: .Smoothed }
+    let small_ids: [u16; 4] = [0, 1, 2, 3]
+    for glyph_index in small_ids {
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let placed = rasterizer.rasterize_into(
+            small_face, GlyphId.from_u16(glyph_index), small_options, mut out,
+        )?
+        assert placed == zero
+        assert out.is_empty()
+    }
+
+    // 1,024 upem at 16 ppem with compound F2Dot14 scale 8 (1/2048): 1 unit = 1/131,072 px
+    // (~7.6294e-6 px < 1e-5 px).
+    let compound_glyphs: Vec<Vec<u8>> = []
+    compound_glyphs.push(simple_glyph(
+        [32_000, 16_000, 16_000, 16_000],
+        [-16_000, -16_000, -32_000, -16_000],
+        [1, 1, 1, 1],
+    ))
+    compound_glyphs.push(simple_glyph(
+        [32_000, 16_001, 16_000, 16_000, 16_000],
+        [-16_000, -16_000, -16_000, -32_000, -16_000],
+        [1, 1, 1, 1, 1],
+    ))
+    let base_compound = comp_header()
+    push_comp_xy(mut base_compound, COMP_SCALE, 0, 0, 0, .Byte)
+    base_compound.push_u16_be(8)
+    compound_glyphs.push(base_compound.into_vec())
+    let subdivided_compound = comp_header()
+    push_comp_xy(mut subdivided_compound, COMP_SCALE, 1, 0, 0, .Byte)
+    subdivided_compound.push_u16_be(8)
+    compound_glyphs.push(subdivided_compound.into_vec())
+    let compound_bytes = font_from_glyphs(compound_glyphs, 1024)
+    let compound_face = Face.from_bytes(compound_bytes.view_of())?
+    let compound_options = Rasterizer.Options { pixels_per_em: 16.0, mode: .Smoothed }
+    let compound_ids: [u16; 2] = [2, 3]
+    for glyph_index in compound_ids {
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let placed = rasterizer.rasterize_into(
+            compound_face, GlyphId.from_u16(glyph_index), compound_options, mut out,
+        )?
+        assert placed == zero
+        assert out.is_empty()
+    }
+}
+
+test "rejects repeated collinear contours and cancels retraced edges in crisp mode" {
+    let empty_tail: [i16] = []
+    let glyphs: Vec<Vec<u8>> = []
+    // 3 + 8,192 * 3 = 24,579 points: repeated collinear diagonal at x = 3000 px (15 ppem).
+    glyphs.push(build_retraced_glyph([0, 0, 0], [0, -1, -2], 8_192, empty_tail, empty_tail))
+    // Non-collinear retraced L (3 + 4,096 * 3 + 2 = 12,293 points) alongside a collinear contour.
+    glyphs.push(build_retraced_glyph([0, 0, 0], [0, -1, -2], 4_096, [20_000, 20_000], [0, -10]))
+    // Same retraced L anchored at x = 0 by a real 1 x 1 box [0, 1] x [-1, 0] so the retraced
+    // diagonal stays at x = 3000 px during f32 accumulation instead of rebasing the origin.
+    glyphs.push(build_retraced_glyph(
+        [0, 0, 1, 1], [-1, 0, 0, -1], 4_096, [20_000, 20_000], [0, -10],
+    ))
+    let raw_bytes = font_from_glyphs(glyphs, 100)
+    let face = Face.from_bytes(raw_bytes.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+
+    let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
+    for mode in modes {
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let options = Rasterizer.Options { pixels_per_em: 15.0, subpixel_phase_x: 0, mode }
+        let placed = rasterizer.rasterize_into(face, GlyphId.from_u16(0), options, mut out)?
+        assert placed == zero
+        assert out.is_empty()
+    }
+
+    let crisp_options = Rasterizer.Options {
+        pixels_per_em: 15.0, subpixel_phase_x: 0, mode: .Crisp,
+    }
+    out.clear()
+    out.push_bytes(SENTINEL[0..5])
+    let retraced_placed = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(1), crisp_options, mut out,
+    )?
+    assert retraced_placed == zero
+    assert out.is_empty()
+
+    let anchored_placed = rasterizer.rasterize_into(
+        face, GlyphId.from_u16(2), crisp_options, mut out,
+    )?
+    assert anchored_placed == Placement { left: 0, top: 0, width: 3001, height: 2 }
+    let anchor_ink = pixel_at(out.view_of(), anchored_placed, 0, 0)
+    assert anchor_ink > 0
+    assert pixel_at(out.view_of(), anchored_placed, 3000, 0) == 0
+    assert pixel_at(out.view_of(), anchored_placed, 3000, 1) == 0
+    assert ink_sum(out.view_of()) == anchor_ink.to_u64()
+}
+
 test "collapses tiny and thin counters instead of inverting them when smoothing" {
     // upem = 1792, ppem = 14 gives exact scale 1/128; outer square is 10 x 10 px.
     let on8: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1]
@@ -1134,10 +1324,10 @@ test "handles compound, empty, degenerate, out-of-range, and non-TrueType glyphs
     let empty_gids: [u16; 6] = [0, 3, 4, 5, 6, 999]
     let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
     for mode in modes {
-        let opts = Rasterizer.Options { pixels_per_em: 14.0, subpixel_phase_x: 30, mode }
+        let options = Rasterizer.Options { pixels_per_em: 14.0, subpixel_phase_x: 30, mode }
         for gid in empty_gids {
             out.push_bytes(SENTINEL[0..5])
-            let pe = rasterizer.rasterize_into(face, GlyphId.from_u16(gid), opts, mut out)?
+            let pe = rasterizer.rasterize_into(face, GlyphId.from_u16(gid), options, mut out)?
             assert pe == zero
             assert out.is_empty()
         }
@@ -1147,8 +1337,8 @@ test "handles compound, empty, degenerate, out-of-range, and non-TrueType glyphs
     assert rasterizer.rasterize_into(face, GlyphId.from_u16(6), crisp, mut out)? == zero
     assert out.is_empty()
     out.push_bytes(SENTINEL[0..5])
-    let tiny_opts = Rasterizer.Options { pixels_per_em: 0.01, mode: .Crisp }
-    assert rasterizer.rasterize_into(face, GlyphId.from_u16(1), tiny_opts, mut out)? == zero
+    let tiny_options = Rasterizer.Options { pixels_per_em: 0.01, mode: .Crisp }
+    assert rasterizer.rasterize_into(face, GlyphId.from_u16(1), tiny_options, mut out)? == zero
     assert out.is_empty()
 
     let otto_raw = outline_class_font(TAG_OTTO, [TAG_CFF])
@@ -1227,8 +1417,10 @@ test "rejects invalid raster options without touching output buffer" {
         -0.0,
     ]
     for ppem in bad_sizes {
-        let opts = Rasterizer.Options { pixels_per_em: ppem }
-        assert raster_fails_preserving_out(mut rasterizer, face, gid, opts, .InvalidSize, mut out)
+        let options = Rasterizer.Options { pixels_per_em: ppem }
+        assert raster_fails_preserving_out(
+            mut rasterizer, face, gid, options, .InvalidSize, mut out,
+        )
     }
 
     // Smallest positive subnormal f32 stays strictly positive in f64 scale and produces zero ink.
@@ -1237,8 +1429,8 @@ test "rejects invalid raster options without touching output buffer" {
     for mode in sub_modes {
         out.clear()
         out.push_bytes(SENTINEL[0..5])
-        let opts = Rasterizer.Options { pixels_per_em: std.f32.from_bits(1), mode }
-        assert rasterizer.rasterize_into(face, gid, opts, mut out)? == zero
+        let options = Rasterizer.Options { pixels_per_em: std.f32.from_bits(1), mode }
+        assert rasterizer.rasterize_into(face, gid, options, mut out)? == zero
         assert out.is_empty()
     }
     // Subnormal ppem where ry underflows to 0.0 while rx stays positive skips isotropic dilation.
@@ -1247,30 +1439,45 @@ test "rejects invalid raster options without touching output buffer" {
     assert split_rx > 0.0 && split_ry == 0.0
     out.clear()
     out.push_bytes(SENTINEL[0..5])
+    rasterizer.dilated.clear()
     let split_options = Rasterizer.Options { pixels_per_em: split_ppem, mode: .Smoothed }
     assert rasterizer.rasterize_into(face, gid, split_options, mut out)? == zero
     assert out.is_empty()
-    assert rasterizer.sink.mode is .Segments
+    assert rasterizer.dilated.is_empty()
+    // Single-zero-radius calls on a non-degenerate 10 x 10 square also skip dilation cleanly.
+    let single_zero_radii: [(f64, f64); 2] = [(0.11, 0.0), (0.0, 0.08)]
+    for (radius_x, radius_y) in single_zero_radii {
+        reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0)
+        OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
+        OutlineSink.line_to(mut rasterizer.sink, 0.0, 10.0)
+        OutlineSink.line_to(mut rasterizer.sink, 10.0, 10.0)
+        OutlineSink.line_to(mut rasterizer.sink, 10.0, 0.0)
+        OutlineSink.close(mut rasterizer.sink)
+        rasterizer.dilated.clear()
+        let placed = rasterize_collected_into(mut rasterizer, radius_x, radius_y, mut out)?
+        assert placed == Placement { left: 0, top: -10, width: 10, height: 10 }
+        assert rasterizer.dilated.is_empty()
+    }
 
     let bad_phases: [u8; 2] = [60, 255]
     for phase in bad_phases {
-        let opts = Rasterizer.Options { pixels_per_em: 16.0, subpixel_phase_x: phase }
+        let options = Rasterizer.Options { pixels_per_em: 16.0, subpixel_phase_x: phase }
         assert raster_fails_preserving_out(
-            mut rasterizer, face, gid, opts, .InvalidConfig, mut out,
+            mut rasterizer, face, gid, options, .InvalidConfig, mut out,
         )
     }
 
-    let bad_lums: [f32; 5] = [
+    let bad_luminances: [f32; 5] = [
         -0.01,
         1.01,
         std.f32.NAN,
         std.f32.INFINITY,
         std.f32.NEG_INFINITY,
     ]
-    for lum in bad_lums {
-        let opts = Rasterizer.Options { pixels_per_em: 16.0, ink_luminance: lum }
+    for luminance in bad_luminances {
+        let options = Rasterizer.Options { pixels_per_em: 16.0, ink_luminance: luminance }
         assert raster_fails_preserving_out(
-            mut rasterizer, face, gid, opts, .InvalidConfig, mut out,
+            mut rasterizer, face, gid, options, .InvalidConfig, mut out,
         )
     }
 }
@@ -1334,17 +1541,19 @@ test "enforces segment, dimension, bitmap, and work caps and clears dirty accumu
     seg_gs.push(seg_comp.into_vec())
     let seg_raw = font_from_glyphs(seg_gs, 1000)
     let seg_face = Face.from_bytes(seg_raw.view_of())?
-    let seg_opts = Rasterizer.Options { pixels_per_em: 1000.0, mode: .Crisp }
+    let segment_options = Rasterizer.Options { pixels_per_em: 1000.0, mode: .Crisp }
     assert raster_fails_preserving_out(
-        mut rasterizer, seg_face, GlyphId.from_u16(1), seg_opts, .LimitExceeded, mut out,
+        mut rasterizer, seg_face, GlyphId.from_u16(1), segment_options, .LimitExceeded, mut out,
     )
     assert rasterizer.sink.error is .Some(Error { kind: .LimitExceeded, .. })
 
     // 3. MAX_RASTER_WORK: 4000 x 10 bitmap (40,000 px), leading box [2, 6] x [0, 10] dirties
-    //    accum, then 21 * 200 single-row 4000-col segments (16,804,200 > 16,777,216 work).
-    let sx: Vec<i16> = Vec.with_capacity(200)
-    let sy: Vec<i16> = Vec.with_capacity(200)
-    let son: Vec<u8> = Vec.with_capacity(200)
+    //    accum (20 work), then 21 copies of the non-degenerate triangle (0, 0), (4000, 1), (0, 2)
+    //    repeated 100 times (300 points: 200 single-row 4000-col diagonals at 4,001 work each plus
+    //    100 2-row verticals = 800,400 per component; 20 + 21 * 800,400 = 16,808,420 > 16,777,216).
+    let sx: Vec<i16> = Vec.with_capacity(300)
+    let sy: Vec<i16> = Vec.with_capacity(300)
+    let son: Vec<u8> = Vec.with_capacity(300)
     let si: u64 = 0
     while si < 100 {
         sx.push(0)
@@ -1352,6 +1561,9 @@ test "enforces segment, dimension, bitmap, and work caps and clears dirty accumu
         son.push(1)
         sx.push(4000)
         sy.push(1)
+        son.push(1)
+        sx.push(0)
+        sy.push(2)
         son.push(1)
         si += 1
     }
@@ -1461,8 +1673,8 @@ test "validates atlas defaults, invalid configs, zero-area, and oversized placem
         Atlas.Config { initial_height: 8, max_height: 16, padding: 16 },
         Atlas.Config { initial_height: 8, max_height: 16, padding: 17 },
     ]
-    for cfg in bad {
-        assert (try Atlas.new(cfg)) is .Err(Error { kind: .InvalidConfig, at: 0 })
+    for config in bad {
+        assert (try Atlas.new(config)) is .Err(Error { kind: .InvalidConfig, at: 0 })
     }
 
     // Valid edge configs: max dimension and padding >= initial_height (still < max_height).
@@ -1503,31 +1715,31 @@ test "validates atlas defaults, invalid configs, zero-area, and oversized placem
 }
 
 test "places 140 varied atlas rectangles without overlap and preserves padding clearance" {
-    let pad: u16 = 2
+    let padding: u16 = 2
     let atlas = Atlas.new(Atlas.Config {
         width: 128,
         initial_height: 64,
         max_height: 256,
         max_pages: 4,
-        padding: pad,
+        padding,
     })?
     let placed: Vec<Atlas.Region> = Vec.with_capacity(140)
     let state: u32 = 0x1234_5678
     let i: u64 = 0
     while i < 140 {
-        let rw = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
-        let rh = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
-        let .Some(rect) = atlas.place(rw, rh, 1) else {
+        let rect_width = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
+        let rect_height = (1 + ((lcg_next(mut state) >> 16) % 28)).to_u16()
+        let .Some(rect) = atlas.place(rect_width, rect_height, 1) else {
             assert false
             return
         }
-        assert rect.width == rw && rect.height == rh
-        let .Some(pg) = atlas.page(rect.page) else {
+        assert rect.width == rect_width && rect.height == rect_height
+        let .Some(page) = atlas.page(rect.page) else {
             assert false
             return
         }
-        assert rect.x.to_u32() + rw.to_u32() + pad.to_u32() <= pg.width.to_u32()
-        assert rect.y.to_u32() + rh.to_u32() + pad.to_u32() <= pg.height.to_u32()
+        assert rect.x.to_u32() + rect_width.to_u32() + padding.to_u32() <= page.width.to_u32()
+        assert rect.y.to_u32() + rect_height.to_u32() + padding.to_u32() <= page.height.to_u32()
         placed.push(rect)
         i += 1
     }
@@ -1537,7 +1749,7 @@ test "places 140 varied atlas rectangles without overlap and preserves padding c
     while a < placed.len() {
         let b = a + 1
         while b < placed.len() {
-            assert regions_separated(placed[a], placed[b], pad.to_u32())
+            assert regions_separated(placed[a], placed[b], padding.to_u32())
             b += 1
         }
         a += 1
