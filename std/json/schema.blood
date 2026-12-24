@@ -193,14 +193,14 @@ priv fn schema_list_has_null_branch(items: buf<std.json.Value>) -> bool {
     false
 }
 
-/// Draft 2020-12 keywords that never reject `null` and do not alter resource scope: metadata
-/// annotations and keywords that apply strictly to numbers, strings, arrays, or objects. Any other
-/// keyword (including `enum`, `const`, `if`/`then`/`else`, `oneOf`, `allOf`, `not`, `$ref`,
+/// Conservative allowlist of Draft 2020-12 keywords that never reject `null` and do not alter
+/// resource scope: common annotations and keywords for numbers, strings, arrays, or objects. Any
+/// other keyword (including `enum`, `const`, `if`/`then`/`else`, `oneOf`, `allOf`, `not`, `$ref`,
 /// `$dynamicRef`, `$id`, `format`, and unknown extensions) forces `anyOf` wrapping instead of
 /// rewriting `"type"` in place.
 priv fn schema_is_null_safe_key(key: str) -> bool {
     match key {
-        "title" | "description" | "default" | "deprecated" | "readOnly" | "writeOnly"
+        "title" | "description" | "default" | "readOnly" | "writeOnly"
         | "examples" | "$$comment"
         | "multipleOf" | "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum"
         | "maxLength" | "minLength" | "pattern" | "contentEncoding" | "contentMediaType"
