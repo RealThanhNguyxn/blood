@@ -268,7 +268,7 @@ priv fn pkg_official_tag_receipt_backfill(cache: str, dep_name: str, url: str, t
 /// check a `package.lock` entry could keep an official `refs/tags/*` label while pinning a different commit.
 priv fn pkg_official_tag_check(cache: str, d: blood.drive_core.LockedDep, offline: bool, allow_file: bool) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
     if !pkg_official_tag_needs_check(d) { return }
-    if d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) {
+    if !pkg_tag_ref_ok(d.ref) {
         fail PkgFault { why: "unsafe or invalid Git revision: ${d.ref}" }
     }
     if pkg_official_tag_receipt_matches(cache, d) { return }
@@ -289,7 +289,7 @@ priv fn pkg_official_tag_check(cache: str, d: blood.drive_core.LockedDep, offlin
         }
     })?
     if tagged != d.rev {
-        fail PkgFault { why: "package.lock says official package '${d.name}' is from ${d.ref[10u64..d.ref.len()]}, but its commit ${d.rev[0..12]} is not that release (${tagged[0..12]}); run blood pkg lock" }
+        fail PkgFault { why: "package.lock says official package '${d.name}' is from ${d.ref[10..d.ref.len()]}, but its commit ${d.rev[0..12]} is not that release (${tagged[0..12]}); run blood pkg lock" }
     }
     pkg_official_tag_receipt_backfill(cache, d.name, d.url, d.ref, d.rev)?
 }
@@ -308,9 +308,7 @@ priv fn pkg_fork_commit_check(cache: str, d: blood.drive_core.LockedDep, offline
     } else {
         "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
     }
-    let on_ref = pkg_git_redacted(d.url, fetch_url, override_why, try {
-        pkg_git_commit_on_a_ref(cache, fetch_url, d.rev, offline, local)?
-    })?
+    let on_ref = pkg_git_redacted(d.url, fetch_url, override_why, try pkg_git_commit_on_a_ref(cache, fetch_url, d.rev, offline, local))?
     if !on_ref {
         fail PkgFault { why: "package.lock pins '${d.name}' to commit ${d.rev[0..12]}, which is not on any branch or tag of its repository; it may come from somebody's fork" }
     }
@@ -509,7 +507,7 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
         if pkg_fetch_git_commit_receipt(cache, d, commit) is Option.Some((cpath, creceipt)) {
             std.sys.Fs.write_atomic(cpath, std.bytes.of_str(creceipt))?
         }
-        if pkg_official_tag_needs_check(d) && d.ref.len() > 10 && blood.drive_core.pkg_git_ref_name_ok(d.ref[10..d.ref.len()]) {
+        if pkg_official_tag_needs_check(d) {
             pkg_official_tag_receipt_write(cache, d.url, d.ref, commit)?
         }
         d

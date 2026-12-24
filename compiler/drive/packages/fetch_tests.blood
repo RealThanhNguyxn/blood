@@ -2184,8 +2184,8 @@ test "resolves tag and branch selectors to 40-char commits, disambiguates collid
         pf_cleanup(cache)
         pf_cleanup("$app_tag/.blood")
         let cold_fetch = exec_pkg_in(app_tag, PkgRequest.Fetch)
-        if cold_fetch.code != 0u8 { let _ = try std.os.eprint(cold_fetch.text) }
-        assert cold_fetch.code == 0u8
+        if cold_fetch.code != 0 { let _ = try std.os.eprint(cold_fetch.text) }
+        assert cold_fetch.code == 0
         let cold_lock = blood.drive_core.parse_package_lock(pkg_manifest_text("$app_tag/package.lock")?)?
         assert cold_lock.deps[0].rev == commit_b && cold_lock.deps[0].hash == hash_b
 
@@ -4707,7 +4707,7 @@ test "a commit locked under a tag must be on a branch or tag of its repository" 
         pf_init_pkg(repo, "Package { name: \"lib\", version: \"1.0.0\" }\n", "namespace lib\npub fn v() -> u64 { 1 }\n", "v1.0.0")?
         let main = pf_git(["-C", repo.clone(), "rev-parse", "--abbrev-ref", "HEAD"])?.trim()
         pf_write("$app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\", source: .Git { url: \"file://$repo\", tag: \"v1.0.0\" } }] }\n")
-        assert exec_pkg_in(app, PkgRequest.Lock).code == 0u8
+        assert exec_pkg_in(app, .Lock).code == 0
         let good_text = pkg_manifest_text("$app/package.lock")?
         let good = blood.drive_core.parse_package_lock(good_text)?
 
@@ -4725,13 +4725,15 @@ test "a commit locked under a tag must be on a branch or tag of its repository" 
         pf_write("$app/package.lock", blood.drive_core.render_package_lock(bad))
         pf_cleanup(cache)
         pf_cleanup("$app/.blood")
-        let refused = exec_pkg_in(app, PkgRequest.Fetch)
-        assert refused.code == 1u8 && refused.text.contains("not on any branch or tag")
+        let refused = exec_pkg_in(app, .Fetch)
+        assert refused.code == 1
+        assert refused.text.contains("not on any branch or tag")
 
         // The same on a machine that already fetched that commit by its hash.
         let _ = pf_fetch(cache, blood.drive_core.LockedDep { name: "lib", url: "file://$repo", rev: fork.clone(), hash: "" })?
-        let warm = exec_pkg_in(app, PkgRequest.Fetch)
-        assert warm.code == 1u8 && warm.text.contains("not on any branch or tag")
+        let warm = exec_pkg_in(app, .Fetch)
+        assert warm.code == 1
+        assert warm.text.contains("not on any branch or tag")
 
         // The real lock works on a clean machine, even after the author moves v1.0.0.
         pf_write("$repo/main.blood", "namespace lib\npub fn v() -> u64 { 3 }\n")
@@ -4740,9 +4742,9 @@ test "a commit locked under a tag must be on a branch or tag of its repository" 
         pf_write("$app/package.lock", good_text)
         pf_cleanup(cache)
         pf_cleanup("$app/.blood")
-        let moved = exec_pkg_in(app, PkgRequest.Fetch)
-        if moved.code != 0u8 { let _ = try std.os.eprint(moved.text) }
-        assert moved.code == 0u8
+        let moved = exec_pkg_in(app, .Fetch)
+        if moved.code != 0 { let _ = try std.os.eprint(moved.text) }
+        assert moved.code == 0
     }
 }
 
@@ -6131,7 +6133,8 @@ test "third-party tag locks reach repository refs without official tag receipts 
         let c_tag = pf_git(["-C", upstream.clone(), "rev-parse", "HEAD"])?.trim()
         let _ = pf_git(["-C", upstream.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "tag", "-a", "v1.0.0-only-ann", "-m", "tag only"])?
         let _ = pf_git(["-C", upstream.clone(), "checkout", "main"])?
-        assert c_tag != c1 && c_tag != c2
+        assert c_tag != c1
+        assert c_tag != c2
 
         blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
         blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
@@ -6158,13 +6161,7 @@ test "third-party tag locks reach repository refs without official tag receipts 
         let raw_c2 = blood.drive_core.LockedDep { name: "third", url: "file://$upstream", rev: c2.clone(), commit: c2.clone(), hash: "", path: "" }
         let got_c2 = pkg_fetch_in(cache, raw_c2, true, mut pass_on)?
         let spoof = blood.drive_core.LockedDep { ref: "refs/tags/v1.0.0", ..got_c2.clone() }
-        let spoof_why = try {
-            let _ = pkg_fetch_in(cache, spoof.clone(), true, mut pass_on)?
-            ""
-        } catch {
-            PkgFault { why } => why
-        }
-        assert spoof_why == ""
+        let _ = pkg_fetch_in(cache, spoof, true, mut pass_on)?
         let got_spoof_off = pkg_fetch_in(cache, spoof, true, mut pass_off)?
         assert got_spoof_off.commit == c2
 
@@ -6179,15 +6176,9 @@ test "third-party tag locks reach repository refs without official tag receipts 
             name: "app",
             deps: [blood.drive_core.DepSpec { name: "third", source: blood.drive_core.DepSource.Git { url: "file://$upstream", tag: "v1.0.0" } }],
         }
-        let _ = pkg_verify_receipt(cache, app_manifest, got_light.clone())?
+        let _ = pkg_verify_receipt(cache, app_manifest, got_light)?
         pkg_official_tag_receipt_write(cache, "file://$upstream", "refs/tags/v1.0.0", c2)?
-        let missing_tag_why = try {
-            let _ = pkg_verify_receipt(cache, app_manifest, got_light.clone())?
-            ""
-        } catch {
-            PkgFault { why } => why
-        }
-        assert missing_tag_why == ""
+        let _ = pkg_verify_receipt(cache, app_manifest, got_light)?
 
         // (5) Invalid tag suffix and empty suffix are rejected before receipts.
         let bad_ref = blood.drive_core.LockedDep { ref: "refs/tags/-v1", ..got_light.clone() }
@@ -6256,7 +6247,9 @@ test "third-party ref receipts isolate bare hash fetches and verify offline with
         let fork = pf_git(["-C", repo.clone(), "rev-parse", "HEAD"])?.trim()
         let _ = pf_git(["-C", repo.clone(), "update-ref", "refs/pull/1/head", fork.clone()])?
         let _ = pf_git(["-C", repo.clone(), "checkout", "main"])?
-        assert c1 != fork && blood.drive_core.pkg_commit_sha_ok(c1) && blood.drive_core.pkg_commit_sha_ok(fork)
+        assert c1 != fork
+        assert blood.drive_core.pkg_commit_sha_ok(c1)
+        assert blood.drive_core.pkg_commit_sha_ok(fork)
 
         // A commit fetched only by its hash cannot later satisfy a lock that calls it a tag or branch.
         let cache_fork = "$root/cache-fork"
@@ -6265,21 +6258,9 @@ test "third-party ref receipts isolate bare hash fetches and verify offline with
         let got_fork = pkg_fetch_in(cache_fork, blood.drive_core.LockedDep { name: "lib", url: "file://$repo", rev: fork.clone(), hash: "" }, true, mut pass_fork)?
         assert got_fork.commit == fork
         let tag_spoof = blood.drive_core.LockedDep { name: "lib", url: "file://$repo", ref: "refs/tags/v1.0.0", rev: fork.clone(), commit: fork.clone(), hash: got_fork.hash.clone(), path: "" }
-        let tag_pass = PkgCheckouts {}
-        defer pkg_checkouts_drop(tag_pass)
-        let tag_why = try {
-            let _ = pkg_fetch_in(cache_fork, tag_spoof, true, mut tag_pass)?
-            ""
-        } catch { PkgFault { why } => why }
-        assert tag_why.contains("not on any branch or tag")
+        assert pf_fetch_refused(cache_fork, tag_spoof, true, "not on any branch or tag")
         let branch_spoof = blood.drive_core.LockedDep { name: "lib", url: "file://$repo", ref: "refs/heads/main", rev: fork.clone(), commit: fork.clone(), hash: got_fork.hash.clone(), path: "" }
-        let branch_pass = PkgCheckouts {}
-        defer pkg_checkouts_drop(branch_pass)
-        let branch_why = try {
-            let _ = pkg_fetch_in(cache_fork, branch_spoof, true, mut branch_pass)?
-            ""
-        } catch { PkgFault { why } => why }
-        assert branch_why.contains("not on any branch or tag")
+        assert pf_fetch_refused(cache_fork, branch_spoof, true, "not on any branch or tag")
 
         // Offline against the cached mirror rejects the unreferenced commit.
         let off_fork_pass = PkgCheckouts { offline: true }
@@ -6307,11 +6288,13 @@ test "third-party ref receipts isolate bare hash fetches and verify offline with
         let off_ok_pass = PkgCheckouts { offline: true }
         defer pkg_checkouts_drop(off_ok_pass)
         let got_off = pkg_fetch_in(cache_fork, on_ref, true, mut off_ok_pass)?
-        assert got_off.commit == c1 && got_off.hash == got_c1_bare.hash
+        assert got_off.commit == c1
+        assert got_off.hash == got_c1_bare.hash
         if is_posix {
-            assert pf_count_log_word(log_path, "clone")? == 0u64
-            assert pf_count_log_word(log_path, "fetch")? == 0u64
-            assert pf_count_log_word(log_path, "ls-remote")? == 0u64
+            assert pf_count_log_word(log_path, "for-each-ref")? >= 1
+            assert pf_count_log_word(log_path, "clone")? == 0
+            assert pf_count_log_word(log_path, "fetch")? == 0
+            assert pf_count_log_word(log_path, "ls-remote")? == 0
         }
         blood.drive_core.host_setenv("BLOOD_GIT", "")
 
@@ -6329,7 +6312,8 @@ test "third-party ref receipts isolate bare hash fetches and verify offline with
         let bare_pass = PkgCheckouts { offline: true }
         defer pkg_checkouts_drop(bare_pass)
         let got_bare = pkg_fetch_in(cache_ref, blood.drive_core.LockedDep { name: "lib", url: "file://$repo", rev: c1.clone(), commit: c1.clone(), hash: got_ref.hash.clone(), path: "" }, true, mut bare_pass)?
-        assert got_bare.commit == c1 && got_bare.hash == got_ref.hash
+        assert got_bare.commit == c1
+        assert got_bare.hash == got_ref.hash
     }
 }
 
@@ -6344,11 +6328,15 @@ test "third-party ref fetch refreshes mirror refs for a branch added later" {
         let cache = "$root/cache"
         let repo = "$root/lib"
         pf_init_pkg(repo, "Package { name: \"lib\", version: \"1.0.0\" }\n", "namespace lib\npub fn v() -> u64 { 1 }\n", "v1.0.0")?
+        let start = pf_git(["-C", repo.clone(), "rev-parse", "HEAD"])?.trim()
+        let _ = pf_git(["-C", repo.clone(), "branch", "published", start.clone()])?
+        let _ = pf_git(["-C", repo.clone(), "tag", "rel", start.clone()])?
         let main = pf_git(["-C", repo.clone(), "rev-parse", "--abbrev-ref", "HEAD"])?.trim()
         let _ = pf_git(["-C", repo.clone(), "checkout", "--detach"])?
         pf_write("$repo/main.blood", "namespace lib\npub fn v() -> u64 { 2 }\n")
         let _ = pf_git(["-C", repo.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-am", "unreferenced"])?
         let c2 = pf_git(["-C", repo.clone(), "rev-parse", "HEAD"])?.trim()
+        let _ = pf_git(["-C", repo.clone(), "update-ref", "refs/pull/1/head", c2.clone()])?
         let _ = pf_git(["-C", repo.clone(), "checkout", main.clone()])?
 
         // Seed the mirror with the unreferenced commit by fetching it by hash.
@@ -6358,21 +6346,35 @@ test "third-party ref fetch refreshes mirror refs for a branch added later" {
         assert got_seed.commit == c2
         let want = blood.drive_core.LockedDep { name: "lib", url: "file://$repo", ref: "refs/heads/main", rev: c2.clone(), commit: c2.clone(), hash: got_seed.hash.clone(), path: "" }
 
-        let before_pass = PkgCheckouts {}
-        defer pkg_checkouts_drop(before_pass)
-        let before_why = try {
-            let _ = pkg_fetch_in(cache, want, true, mut before_pass)?
-            ""
-        } catch { PkgFault { why } => why }
-        assert before_why.contains("not on any branch or tag")
+        // A pull-only ref is not on a branch or tag; this refresh also caches the initial
+        // published branch and rel tag in the mirror.
+        assert pf_fetch_refused(cache, want, true, "not on any branch or tag")
 
-        // The remote later publishes a branch containing the locked commit; the online retry
-        // refreshes branches and tags under the exclusive mirror lock and succeeds.
-        let _ = pf_git(["-C", repo.clone(), "branch", "published", c2.clone()])?
+        // Upstream replaces those refs with directory/file-conflicting nested names: the stale
+        // published branch and rel tag must be pruned so published/topic can hold c2.
+        let _ = pf_git(["-C", repo.clone(), "branch", "-D", "published"])?
+        let _ = pf_git(["-C", repo.clone(), "branch", "published/topic", c2.clone()])?
+        let _ = pf_git(["-C", repo.clone(), "tag", "-d", "rel"])?
+        let _ = pf_git(["-C", repo.clone(), "tag", "rel/v1", main.clone()])?
+
+        // Offline still refuses before the online refresh can prune and fetch the new refs.
+        let off_pass = PkgCheckouts { offline: true }
+        defer pkg_checkouts_drop(off_pass)
+        let off_why = try {
+            let _ = pkg_fetch_in(cache, want, true, mut off_pass)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert off_why.contains("not on any branch or tag")
+
+        // The online retry refreshes and prunes the conflicting branch and tag names under the
+        // exclusive mirror lock, then finds c2 on published/topic.
         let after_pass = PkgCheckouts {}
         defer pkg_checkouts_drop(after_pass)
         let got = pkg_fetch_in(cache, want, true, mut after_pass)?
-        assert got.commit == c2 && got.hash == got_seed.hash
+        assert got.commit == c2
+        assert got.hash == got_seed.hash
     }
 }
 
@@ -6380,6 +6382,7 @@ test "official package locked to a moved release tag is rejected" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
         defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
         let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-official-moved-tag")?
         defer { pf_cleanup(root) }
         let cache = "$root/cache"
@@ -6404,7 +6407,6 @@ test "official package locked to a moved release tag is rejected" {
         let _ = pf_git(["-C", upstream.clone(), "tag", "-f", "--", "v0.0.1", c2.clone()])?
         blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
         blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "0")
-        blood.drive_core.host_setenv("BLOOD_GIT", "")
         blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "file://$upstream")
         blood.drive_core.host_setenv("BLOOD_TOOLCHAIN_REPO", "")
         let pass = PkgCheckouts {}
@@ -6415,7 +6417,8 @@ test "official package locked to a moved release tag is rejected" {
             ""
         } catch { PkgFault { why } => why }
         assert why.contains("official package 'core' is from v0.0.1")
-        assert why.contains(c1[0..12]) && why.contains(c2[0..12])
+        assert why.contains(c1[0..12])
+        assert why.contains(c2[0..12])
         assert !why.contains(upstream)
     }
 }
@@ -6424,6 +6427,7 @@ test "official branch lock rejects a fork commit and redacts override failures" 
     provide { std.os.Libc, std.sys.SystemFs } {
         let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
         defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
         let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-official-branch-fork")?
         defer { pf_cleanup(root) }
         let cache = "$root/cache"
@@ -6452,7 +6456,6 @@ test "official branch lock rejects a fork commit and redacts override failures" 
         let _ = pf_git(["-C", upstream.clone(), "update-ref", "refs/pull/1/head", fork.clone()])?
         blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
         blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "0")
-        blood.drive_core.host_setenv("BLOOD_GIT", "")
         blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "file://$upstream")
         blood.drive_core.host_setenv("BLOOD_TOOLCHAIN_REPO", "")
 
@@ -6477,9 +6480,8 @@ test "official branch lock rejects a fork commit and redacts override failures" 
         pf_cleanup(upstream)
         let pass_redact = PkgCheckouts {}
         defer pkg_checkouts_drop(pass_redact)
-        let redact_dep = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/heads/main", rev: fork.clone(), commit: fork.clone(), hash: "", path: "" }
         let redact_why = try {
-            let _ = pkg_fetch_in(cache_redact, redact_dep, true, mut pass_redact)?
+            let _ = pkg_fetch_in(cache_redact, branch_dep, true, mut pass_redact)?
             ""
         } catch { PkgFault { why } => why }
         assert redact_why == "failed to resolve 'refs/heads/main' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"

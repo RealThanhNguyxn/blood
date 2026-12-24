@@ -1232,6 +1232,11 @@ fn pkg_commit_receipt_matches(cache: str, d: blood.drive_core.LockedDep, commit:
     pkg_receipt_matches(cpath, creceipt)
 }
 
+/// Whether `ref_name` is a `refs/tags/<name>` ref with a non-empty, valid tag suffix.
+priv fn pkg_tag_ref_ok(ref_name: str) -> bool {
+    ref_name.starts_with("refs/tags/") && ref_name.len() > 10 && blood.drive_core.pkg_git_ref_name_ok(ref_name[10..ref_name.len()])
+}
+
 /// Whether `d` is an official repository entry locked to a `refs/tags/*` ref with a 40-char `rev`.
 pub fn pkg_official_tag_needs_check(d: blood.drive_core.LockedDep) -> bool {
     pkg_is_official_url(d.url) && d.ref.starts_with("refs/tags/") && blood.drive_core.pkg_commit_sha_ok(d.rev)
@@ -1250,7 +1255,7 @@ pub fn pkg_official_tag_receipt(cache: str, url: str, tag_ref: str, commit: str)
 /// official `refs/tags/*` pinned-commit entry).
 pub fn pkg_official_tag_receipt_matches(cache: str, d: blood.drive_core.LockedDep) -> bool needs { std.os.Libc } {
     if !pkg_official_tag_needs_check(d) { return true }
-    if cache == "" || d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) { return false }
+    if cache == "" || !pkg_tag_ref_ok(d.ref) { return false }
     let (tpath, tid) = pkg_official_tag_receipt(cache, d.url, d.ref, d.rev)
     pkg_receipt_matches(tpath, tid)
 }
@@ -1293,7 +1298,7 @@ priv fn pkg_direct(root: blood.drive_core.PackageManifest, dep: blood.drive_core
 fn pkg_source_check(d: blood.drive_core.LockedDep) fails { PkgFault } {
     if d.hash != "" && !blood.drive_core.pkg_pin_hash_ok(d.hash) { fail PkgFault { why: "invalid package hash" } }
     if d.path != "" && !blood.drive_core.pkg_git_path_confined(d.path) { fail PkgFault { why: "unsafe package subdirectory: ${d.path}" } }
-    if d.ref.starts_with("refs/tags/") && (d.ref.len() <= 10 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10..d.ref.len()])) {
+    if d.ref.starts_with("refs/tags/") && !pkg_tag_ref_ok(d.ref) {
         fail PkgFault { why: "unsafe or invalid Git revision: ${d.ref}" }
     }
 }

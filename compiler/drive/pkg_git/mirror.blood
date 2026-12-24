@@ -250,7 +250,7 @@ priv fn pkg_git_local_resolve_ref(mirror: str, rev: str) -> Option<str> needs { 
     pkg_git_local_commit(mirror, rev)
 }
 
-/// Whether `sha` is contained by a branch or tag ref in `mirror`.
+/// Returns `.Some(sha)` when `sha` is contained by a branch or tag ref in `mirror`.
 priv fn pkg_git_local_on_a_ref(mirror: str, sha: str) -> Option<str> needs { std.os.Libc } {
     if !pkg_git_is_commit_sha(sha) { return .None }
     let out = try {
@@ -404,7 +404,8 @@ priv fn pkg_git_check_no_redirect_override(mirror: str, url: str) needs { std.os
 
 /// Whether `sha` is reachable from a branch or tag of `url`. Checks the existing bare mirror
 /// under its shared lock first; when online and the commit is not on a branch or tag, clones or
-/// refreshes branches and tags under the exclusive mirror lock and re-checks before returning.
+/// refreshes and prunes deleted branches and tags under the exclusive mirror lock so upstream
+/// directory/file ref renames do not wedge the mirror, then re-checks before returning.
 priv fn pkg_git_commit_on_a_ref(
     cache: str,
     url: str,
@@ -415,7 +416,7 @@ priv fn pkg_git_commit_on_a_ref(
     if cache == "" || !pkg_git_is_commit_sha(sha) { return false }
     let proto = pkg_git_url_proto(url, local)?
     match pkg_git_lookup_mirror_shared(cache, url, .OnRef(sha.clone()))? {
-        .Hit(_) => return true
+        .Hit => return true
         .Absent | .Miss => ()
     }
     if offline { return false }
@@ -425,11 +426,11 @@ priv fn pkg_git_commit_on_a_ref(
     let lock_fd = pkg_git_lock_acquire(pkg_git_mirror_lock(cache, url))?
     defer pkg_git_lock_release(move lock_fd)
     pkg_git_clone_mirror_locked(git_root, mirror, url, proto)?
-    if pkg_git_local_on_a_ref(mirror, sha) is .Some(_) { return true }
+    if pkg_git_local_on_a_ref(mirror, sha) is .Some { return true }
     pkg_git_verify_origin(mirror, url)?
     if proto is .Https { pkg_git_check_no_redirect_override(mirror, url)? }
-    let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--no-tags", "--refmap=", "--", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], proto)?
-    pkg_git_local_on_a_ref(mirror, sha) is .Some(_)
+    let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--prune", "--no-tags", "--refmap=", "--", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], proto)?
+    pkg_git_local_on_a_ref(mirror, sha) is .Some
 }
 
 priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs { std.os.Libc } fails { PkgFault } {
