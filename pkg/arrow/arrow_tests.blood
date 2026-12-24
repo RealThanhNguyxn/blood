@@ -3303,9 +3303,21 @@ test "nested cached dictionary metadata and repeated unrelated replacements" {
     assert tight.dict_meta_bytes == retained + std.mem.size_of<DictEntry>()
 
     let file = write_file(schema, [move batch])?
-    let file_reader = FileReader.with_options(file.view_of(), read_msg_cap(exact))?
+    let file_reader = FileReader.with_options(file.view_of(), read_msg_cap(base))?
     assert file_reader.dicts.len() == 2
-    assert_ipc_err(file.view_of(), .File, .Open, read_msg_cap(retained + std.mem.size_of<DictEntry>() - 1), .SizeLimit)
+
+    // Put the tiny dictionary first so the heavy dictionary's admission exercises the cached
+    // metadata total carried across blocks (base alone is 1 DictEntry short).
+    let tiny_first_schema = Schema.new([
+        Field.new_dict("tiny", make_dict_type(.Int32, .Int32), true, 8),
+        Field.new_dict("heavy", make_dict_type(.Int32, nested), true, 7),
+    ])
+    let tiny_first_batch = RecordBatch.new_empty(tiny_first_schema.clone())?
+    let tiny_first_file = write_file(tiny_first_schema, [move tiny_first_batch])?
+    let file_exact = base + std.mem.size_of<DictEntry>()
+    let tiny_first_reader = FileReader.with_options(tiny_first_file.view_of(), read_msg_cap(file_exact))?
+    assert tiny_first_reader.dicts.len() == 2
+    assert_ipc_err(tiny_first_file.view_of(), .File, .Open, read_msg_cap(file_exact - 1), .SizeLimit)
 }
 
 test "dictionary lookup and delta errors precede metadata admission and cloning" {
