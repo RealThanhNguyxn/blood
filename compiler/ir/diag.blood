@@ -589,7 +589,7 @@ pub fn worker_violation_fix(name: str, extra: str) -> str {
             "a dedicated thread cannot reach a stateful layer because layer state lives on the caller's `provide` frame: wire a stateless `shareable` layer, or provide the stateful layer inside a helper function called by the thread"
         }
     }
-    else if name == WorkerViolation.DetachedService.name() { "a dedicated thread may only reach `shareable` services backed by resolved stateless layers (with every service of a multi-service layer marked `shareable`): mark the service `shareable` if safe, or call it before spawning and pass its result in" }
+    else if name == WorkerViolation.DetachedService.name() { "a dedicated thread may only reach `shareable` services or `std.tasks.Tasks`, backed by resolved stateless layers (including every service of a multi-service layer): mark the service `shareable` if safe, or call it before spawning and pass its result in" }
     else { "" }
 }
 

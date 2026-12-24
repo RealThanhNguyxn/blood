@@ -136,11 +136,11 @@ test "worker_violation_fix omits internal ticket ids from user-facing fix text" 
     assert det_cap.contains("cannot capture") && det_cap.contains("Portable")
     assert det_layer.contains("state `count`") && det_layer.contains("provide")
     assert det_layer_plain.contains("stateful layer")
-    assert det_svc.contains("shareable") && det_svc.contains("stateless")
+    assert det_svc.contains("shareable") && det_svc.contains("stateless") && det_svc.contains("std.tasks.Tasks")
     let det_layer_diag = Diag {
-        code: Code.WorkerViolation,
-        site: Site.Whole,
-        args: [DiagArg.Word { text: WorkerViolation.DetachedLayerState { field: "" }.name() }, DiagArg.Word { text: "count" }],
+        code: .WorkerViolation,
+        site: .Whole,
+        args: [.Word { text: WorkerViolation.DetachedLayerState { field: "" }.name() }, .Word { text: "count" }],
     }
     assert diag_fix(det_layer_diag).contains("state `count`")
     for row in PARTIAL_GAPS {

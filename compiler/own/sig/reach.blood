@@ -229,7 +229,7 @@ priv fn sg_join_service_bound(acc: Option<blood.SlotBoundKind>, next: blood.Slot
 /// its transitive `inner` evidence rows, without downgrading `ServiceStateless`.
 priv fn sg_evidence_service_bound(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, ev: blood.EvidenceId, depth: u32) -> Option<blood.SlotBoundKind> fails { blood.Unsupported } {
     let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
-    let blood.Evidence.Impl { slot, inner, .. } = ev_table[i] else { return .None }
+    let .Impl { slot, inner, .. } = ev_table[i] else { return .None }
     let best: Option<blood.SlotBoundKind> = .None
     if impl_evidence_slot(env, slot) is .Some(si) && si < slot_sigs.len() && slot_sigs[si] is .Some(cs) {
         for b in cs.slot_bounds {

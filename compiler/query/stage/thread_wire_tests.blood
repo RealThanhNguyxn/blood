@@ -1,7 +1,7 @@
 /// Pins for `body_verify_impl_ops` handling of `ServiceStateless` and `CallbackDetached`.
 namespace blood.query
 
-priv fn tw_run_inherited(move svc_bounds: Vec<blood.SlotBound>) -> (Option<ConductFault>, Vec<blood.SlotBound>) {
+priv fn run_inherited_bounds(move svc_bounds: Vec<blood.SlotBound>) -> (Option<ConductFault>, Vec<blood.SlotBound>) {
     let service_fact = blood.own.empty_sig(0u32)
     service_fact.slot_bounds = move svc_bounds
     service_fact.hash = blood.own.sig_hash(service_fact)
@@ -29,7 +29,7 @@ priv fn tw_run_inherited(move svc_bounds: Vec<blood.SlotBound>) -> (Option<Condu
     (fault, bounds)
 }
 
-priv fn tw_forward_cb_cfg(helper_slot: u16) -> blood.cfg.Cfg {
+priv fn forward_callback_cfg(helper_slot: u16) -> blood.cfg.Cfg {
     let unit_ty: blood.TyId = blood.Ordinal.of(0)
     let cb_ty: blood.TyId = blood.Ordinal.of(1)
     let g = blood.cfg.Cfg {
@@ -65,18 +65,18 @@ priv fn tw_forward_cb_cfg(helper_slot: u16) -> blood.cfg.Cfg {
 }
 
 test "body_verify_impl_ops remaps inherited ServiceStateless to INHERITED_SELF_SLOT without weakening" {
-    let (f_one, b_one) = tw_run_inherited([blood.SlotBound { slot: 0u32, kind: .ServiceStateless }])
+    let (f_one, b_one) = run_inherited_bounds([blood.SlotBound { slot: 0u32, kind: .ServiceStateless }])
     assert f_one is .None
     assert b_one == [blood.SlotBound { slot: blood.INHERITED_SELF_SLOT, kind: .ServiceStateless }]
 
-    let (f_ws, b_ws) = tw_run_inherited([
+    let (f_ws, b_ws) = run_inherited_bounds([
         blood.SlotBound { slot: 0u32, kind: .ServiceShareable },
         blood.SlotBound { slot: 1u32, kind: .ServiceStateless },
     ])
     assert f_ws is .None
     assert b_ws == [blood.SlotBound { slot: blood.INHERITED_SELF_SLOT, kind: .ServiceStateless }]
 
-    let (f_sw, b_sw) = tw_run_inherited([
+    let (f_sw, b_sw) = run_inherited_bounds([
         blood.SlotBound { slot: 0u32, kind: .ServiceStateless },
         blood.SlotBound { slot: 1u32, kind: .ServiceShareable },
     ])
@@ -84,7 +84,7 @@ test "body_verify_impl_ops remaps inherited ServiceStateless to INHERITED_SELF_S
     assert b_sw == [blood.SlotBound { slot: blood.INHERITED_SELF_SLOT, kind: .ServiceStateless }]
 
     for kind in [blood.SlotBoundKind.CallbackShareable, blood.SlotBoundKind.CallbackDetached] {
-        let (f_cb, _) = tw_run_inherited([blood.SlotBound { slot: 0u32, kind }])
+        let (f_cb, _) = run_inherited_bounds([blood.SlotBound { slot: 0u32, kind }])
         assert f_cb is .Some(.Malformed { stage: .Access, .. })
     }
 }
@@ -134,7 +134,7 @@ test "body_verify_impl_ops refuses layer and trait impl ops that infer CallbackD
     let ohr_l: Vec<u32> = []
     let irq_l = false
     let oirq_l: Vec<bool> = []
-    let ops_l: Vec<blood.cfg.Cfg> = [tw_forward_cb_cfg(2u16)]
+    let ops_l: Vec<blood.cfg.Cfg> = [forward_callback_cfg(2u16)]
     let fault_l = body_verify_impl_ops(
         layer_sig, mut ops_l, move layer_env, [.None, .None, .Some(helper_fact.clone())], .Some(1u32),
         mut unsh_l, mut bnds_l, mut det_l, mut hr_l, mut ohr_l, mut irq_l, mut oirq_l, 255u8,
@@ -164,7 +164,7 @@ test "body_verify_impl_ops refuses layer and trait impl ops that infer CallbackD
     let ohr_i: Vec<u32> = []
     let irq_i = false
     let oirq_i: Vec<bool> = []
-    let ops_i: Vec<blood.cfg.Cfg> = [tw_forward_cb_cfg(2u16)]
+    let ops_i: Vec<blood.cfg.Cfg> = [forward_callback_cfg(2u16)]
     let fault_i = body_verify_impl_ops(
         impl_sig, mut ops_i, move impl_env, [.None, .None, .Some(helper_fact)], .Some(1u32),
         mut unsh_i, mut bnds_i, mut det_i, mut hr_i, mut ohr_i, mut irq_i, mut oirq_i, 255u8,

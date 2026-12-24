@@ -39,9 +39,10 @@ pub struct ParamPath { input: u32, steps: Vec<PathStep> }
 /// bounds are omitted rather than represented. Three slot namespaces share `SlotBound.slot`, told
 /// apart by [[SlotBoundKind.domain]]: a type parameter (`Portable`, `Shareable`, `Both`), a
 /// `needs` service (`ServiceShareable`, or the stronger `ServiceStateless` requiring a `shareable`
-/// service backed only by stateless layers), and a callable value formal (`CallbackShareable` for
-/// scoped worker threads, or the stronger `CallbackDetached` for a zero-capture callback that may
-/// outlive the caller's frame and reach only `ServiceStateless` services).
+/// service or `std.tasks.Tasks` backed only by stateless layers), and a callable value formal
+/// (`CallbackShareable` for scoped worker threads, or the stronger `CallbackDetached` for a
+/// zero-capture callback that may outlive the caller's frame and reach only `ServiceStateless`
+/// services).
 @derive(Eq, bind.Pack, Copy)
 pub enum SlotBoundKind { Portable, Shareable, Both, ServiceShareable, CallbackShareable, ServiceStateless, CallbackDetached }
 
@@ -60,20 +61,10 @@ pub fn SlotBoundKind.needs_portable(k: SlotBoundKind) -> bool { k is .Portable |
 pub fn SlotBoundKind.needs_shareable(k: SlotBoundKind) -> bool { k is .Shareable || k is .Both }
 
 /// Whether `k` constrains a `needs` service or trait-bound evidence slot (domain 1).
-pub fn SlotBoundKind.is_service(k: SlotBoundKind) -> bool {
-    match k {
-        .ServiceShareable | .ServiceStateless => true
-        .Portable | .Shareable | .Both | .CallbackShareable | .CallbackDetached => false
-    }
-}
+pub fn SlotBoundKind.is_service(k: SlotBoundKind) -> bool { k.domain() == 1u8 }
 
 /// Whether `k` constrains a callable value formal (domain 2).
-pub fn SlotBoundKind.is_callback(k: SlotBoundKind) -> bool {
-    match k {
-        .CallbackShareable | .CallbackDetached => true
-        .Portable | .Shareable | .Both | .ServiceShareable | .ServiceStateless => false
-    }
-}
+pub fn SlotBoundKind.is_callback(k: SlotBoundKind) -> bool { k.domain() == 2u8 }
 
 /// Sentinel `SlotBound.slot` for a service bound (`ServiceShareable` or `ServiceStateless`) copied
 /// from an inherited `Service` default op, so it never collides with a layer's own
