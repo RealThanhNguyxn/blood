@@ -961,10 +961,10 @@ test "vm_wait_arm skips spawning a timer fiber for saturated timeouts and stays 
     assert w1 & 0xFF_FFFF == base_slot
     assert (w1 >> 24) == gen0 + 1
     assert std.rt.vm_wait_park(t_max, wake_a, 0)
-    fiber_join(w1)
-    std.rt.vm_wait_disarm(t_max)
     assert fiber_now() == 1
     assert std.rt.atomic_load_at<u32>(wake_a, .Acquire) == 1
+    fiber_join(w1)
+    std.rt.vm_wait_disarm(t_max)
 
     fiber_sleep(99)
     assert fiber_now() == 100
@@ -982,10 +982,10 @@ test "vm_wait_arm skips spawning a timer fiber for saturated timeouts and stays 
     assert w2 & 0xFF_FFFF == base_slot
     assert (w2 >> 24) == gen0 + 2
     assert std.rt.vm_wait_park(t_over, wake_a, 0)
-    fiber_join(w2)
-    std.rt.vm_wait_disarm(t_over)
     assert fiber_now() == 101
     assert std.rt.atomic_load_at<u32>(wake_a, .Acquire) == 2
+    fiber_join(w2)
+    std.rt.vm_wait_disarm(t_over)
 
     std.rt.atomic_store_at<u32>(wake_a, 0, .Release)
     let t_fin = std.rt.vm_wait_arm(wake_a, std.u64.MAX - 1 - 101)
