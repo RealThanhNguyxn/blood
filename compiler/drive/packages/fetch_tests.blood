@@ -6213,6 +6213,13 @@ test "third-party tag locks reach repository refs without official tag receipts 
             PkgFault { why } => why
         }
         assert empty_tag_why.contains("unsafe or invalid Git revision")
+        let empty_verify_why = try {
+            let _ = pkg_verify_receipt(cache, app_manifest, empty_tag)?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert empty_verify_why.contains("unsafe or invalid Git revision")
 
         // (6) An annotated tag-only commit on a fresh cache is reachable without main refs.
         let tag_only_cache = "$root/cache-tag-only"
@@ -6463,10 +6470,10 @@ test "official branch lock rejects a fork commit and redacts override failures" 
         // (2) Bare fork fetch through the official override warms the mirror, then the branch lock
         //     fails inside pkg_git_commit_on_a_ref with only the fixed override label.
         let pass_bare = PkgCheckouts {}
+        defer pkg_checkouts_drop(pass_bare)
         let bare_dep = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, rev: fork.clone(), hash: "", path: "" }
         let got_bare = pkg_fetch_in(cache_redact, bare_dep, true, mut pass_bare)?
         assert got_bare.commit == fork
-        pkg_checkouts_drop(pass_bare)
         pf_cleanup(upstream)
         let pass_redact = PkgCheckouts {}
         defer pkg_checkouts_drop(pass_redact)
@@ -6475,7 +6482,7 @@ test "official branch lock rejects a fork commit and redacts override failures" 
             let _ = pkg_fetch_in(cache_redact, redact_dep, true, mut pass_redact)?
             ""
         } catch { PkgFault { why } => why }
-        assert redact_why.contains(PKG_OFFICIAL_OVERRIDE_LABEL)
+        assert redact_why == "failed to resolve 'refs/heads/main' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
         assert !redact_why.contains(upstream)
     }
 }

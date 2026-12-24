@@ -1293,7 +1293,7 @@ priv fn pkg_direct(root: blood.drive_core.PackageManifest, dep: blood.drive_core
 fn pkg_source_check(d: blood.drive_core.LockedDep) fails { PkgFault } {
     if d.hash != "" && !blood.drive_core.pkg_pin_hash_ok(d.hash) { fail PkgFault { why: "invalid package hash" } }
     if d.path != "" && !blood.drive_core.pkg_git_path_confined(d.path) { fail PkgFault { why: "unsafe package subdirectory: ${d.path}" } }
-    if d.ref.starts_with("refs/tags/") && (d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()])) {
+    if d.ref.starts_with("refs/tags/") && (d.ref.len() <= 10 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10..d.ref.len()])) {
         fail PkgFault { why: "unsafe or invalid Git revision: ${d.ref}" }
     }
 }

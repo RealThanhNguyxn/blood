@@ -300,22 +300,17 @@ priv fn pkg_official_tag_check(cache: str, d: blood.drive_core.LockedDep, offlin
 /// are held to their exact tag by `pkg_official_tag_check`. A fresh lock resolves a symbolic
 /// `refs/...` selector to a tagged or branched commit before this check; `pkg_checkout_spec`
 /// refuses symbolic `rev`s that differ from `ref`, and pinned commits carry a 40-char `rev`.
-priv fn pkg_fork_commit_check(cache: str, d: blood.drive_core.LockedDep, offline: bool, allow_file: bool) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+priv fn pkg_fork_commit_check(cache: str, d: blood.drive_core.LockedDep, offline: bool, local: PkgGitLocal) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
     if d.ref == "" || !blood.drive_core.pkg_commit_sha_ok(d.rev) || pkg_official_tag_needs_check(d) { return }
     let fetch_url = pkg_fetch_url(d.url)
-    let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
-    let on_ref = try {
-        pkg_git_commit_on_a_ref(cache, fetch_url, d.rev, offline, local)?
-    } catch {
-        PkgFault { why } => {
-            let override_why = if offline {
-                "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-            } else {
-                "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-            }
-            fail pkg_override_fault(d.url, fetch_url, why, override_why)
-        }
+    let override_why = if offline {
+        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
     }
+    let on_ref = pkg_git_redacted(d.url, fetch_url, override_why, try {
+        pkg_git_commit_on_a_ref(cache, fetch_url, d.rev, offline, local)?
+    })?
     if !on_ref {
         fail PkgFault { why: "package.lock pins '${d.name}' to commit ${d.rev[0..12]}, which is not on any branch or tag of its repository; it may come from somebody's fork" }
     }
@@ -468,7 +463,7 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
         defer { pkg_git_remove_tree(tree) }
         let (mirror, commit) = pkg_checkout(mut pass, cache, d, allow_file)?
         let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
-        pkg_fork_commit_check(cache, d, pass.offline, allow_file)?
+        pkg_fork_commit_check(cache, d, pass.offline, local)?
         let exported = try pkg_git_export_tree_with(mirror, commit, export_path, tree, pass.offline, local)
         if exported is .Err(PkgFault { why }) {
             if pkg_export_subpath_fault(export_path, why) is Option.Some(fault) { fail fault }
@@ -514,7 +509,7 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
         if pkg_fetch_git_commit_receipt(cache, d, commit) is Option.Some((cpath, creceipt)) {
             std.sys.Fs.write_atomic(cpath, std.bytes.of_str(creceipt))?
         }
-        if pkg_official_tag_needs_check(d) && d.ref.len() > 10u64 && blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) {
+        if pkg_official_tag_needs_check(d) && d.ref.len() > 10 && blood.drive_core.pkg_git_ref_name_ok(d.ref[10..d.ref.len()]) {
             pkg_official_tag_receipt_write(cache, d.url, d.ref, commit)?
         }
         d
