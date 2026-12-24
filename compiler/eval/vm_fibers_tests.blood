@@ -56,7 +56,7 @@ test "a sleep that saturates the virtual clock does not expire and deadlocks" {
     let m = fib_module([interp_u(6, std.u64.MAX), fib_call(7, 3, [6]), fib_call(5, 4, [])], [interp_u(2, 0), fib_wait(1, 2)])
     let h = heap_new()
     let detail = try {
-        let _ = run(m, 0, [], mut h, Budget { max_steps: 256 })?;
+        let _ = run(m, 0, [], mut h, Budget { max_steps: 256 })?
         ""
     } catch {
         Trap { kind, detail, .. } => if kind is .Deadlock { detail } else { "" }
@@ -72,12 +72,11 @@ test "a sleep that saturates the virtual clock does not expire and deadlocks" {
 
     let lone = fib_rows([.Sleeping(std.u64.MAX)])
     assert fiber_pick(mut lone) is .None
-    let stub = interp_function(0, [interp_block(0, [interp_u(0, 0)], interp_ret(0))], [0], [], [])
-    let dm = interp_module([stub])
-    let cap = TraceCapture {}
-    let trap = fiber_deadlock(dm, lone, eval_frame_with([], [], 0, 0), EvalPc {}, [], t_clk(), heap_new(), mut cap)
+    let cap = TraceCapture { keep_frames: true }
+    let trap = fiber_deadlock(m, lone, eval_frame_with([], [], 0, 0), EvalPc {}, [], t_clk(), heap_new(), mut cap)
     assert trap.detail.contains("sleeping indefinitely")
-    assert trap.detail != "deadlock:"
+    assert cap.frames.len() == 1
+    assert cap.frames[0].func == 0
 }
 
 priv fn fib_ld(dst: u32, addr: u32) -> compiler.BirOp { compiler.BirOp.AtomicLoad { dst, target: compiler.AtomTarget.Addr { addr }, width: compiler.AtomWidth.U32, order: addr } }
@@ -609,6 +608,7 @@ test "fiber_seed preserves now_ns and every sleeper deadline while updating rng"
     assert !fiber_host(m0, mut fib, .Seed, 4, [.Bits(42)], [], mut f, mut h, mut clk)?
     assert fib.now_ns == 100
     assert fib.rng == fiber_rng_of(42)
+    assert fib.all[0].state is .Ready
     let .Sleeping(w1) = fib.all[1].state else { fail Gap { what: "fiber 1 not sleeping" } }
     assert w1 == 105
     let .Sleeping(w2) = fib.all[2].state else { fail Gap { what: "fiber 2 not sleeping" } }
@@ -1238,12 +1238,10 @@ test "a spawned fiber joining itself blocks and deadlocks while handle zero stay
     assert self_join == 1
     fib.all[0].state = .Joining(1)
     assert fiber_pick(mut fib) is .None
-    let stub = interp_function(0, [interp_block(0, [interp_u(0, 0)], interp_ret(0))], [0], [], [])
-    let dm = interp_module([stub.clone(), interp_function(1, stub.function.blocks, [0], [], [])])
     let cap = TraceCapture {}
-    let trap = fiber_deadlock(dm, fib, eval_frame_with([], [], 1, 0), EvalPc {}, [], t_clk(), heap_new(), mut cap)
-    assert trap.detail.contains("fiber 1")
-    assert trap.detail.contains("joining fiber 1")
+    let trap = fiber_deadlock(m, fib, eval_frame_with([], [], 1, 0), EvalPc {}, [], t_clk(), heap_new(), mut cap)
+    assert trap.detail.contains("fiber 0 (fn#0) joining fiber 1")
+    assert trap.detail.contains("fiber 1 (fn#1) joining fiber 1")
 
     let m1 = fib_module([fib_call(7, 5, [4])], [interp_u(2, 1), fib_call(3, 5, [2])])
     m1.functions.push(fib_stub(5, 1))
@@ -1251,15 +1249,14 @@ test "a spawned fiber joining itself blocks and deadlocks while handle zero stay
     m1.refs = interp_refs("demo.main", m1.names)
     let h1 = heap_new()
     let detail = try {
-        let _ = run(m1, 0, [], mut h1, Budget { max_steps: 256 })?;
+        let _ = run(m1, 0, [], mut h1, Budget { max_steps: 256 })?
         ""
     } catch {
         Trap { kind, detail, .. } => if kind is .Deadlock { detail } else { "" }
         Gap { what } => what
     }
-    assert detail.contains("joining fiber 1")
-    assert detail.contains("fiber 0")
-    assert detail.contains("fiber 1")
+    assert detail.contains("fiber 0 (demo.main) joining fiber 1")
+    assert detail.contains("fiber 1 (demo.child) joining fiber 1")
 }
 
 test "fiber_finish rejects a missing slot and accounts for the running frame's lent bytes" {
