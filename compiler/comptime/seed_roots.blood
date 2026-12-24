@@ -4,13 +4,13 @@
 namespace blood.comptime
 
 /// Seed-build stage-root placeholder; delete once the pinned seed includes this removal.
-pub fn comptime_exec() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.21 and includes this removal
+pub fn comptime_exec() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.22 and includes this removal
 
 /// Seed-build stage-root placeholder; delete once the pinned seed includes this removal.
-pub fn comptime_prepare_derive() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.21 and includes this removal
+pub fn comptime_prepare_derive() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.22 and includes this removal
 
 /// Seed-build stage-root placeholder; delete once the pinned seed includes this removal.
-pub fn comptime_build_cold() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.21 and includes this removal
+pub fn comptime_build_cold() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.22 and includes this removal
 
 /// Seed-build stage-root placeholder; delete once the pinned seed includes this removal.
-pub fn comptime_exec_cached() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.21 and includes this removal
+pub fn comptime_exec_cached() {} // compat: expires: 2027-01-20 (#3590) delete once pinned seed bumps past v0.0.22 and includes this removal
