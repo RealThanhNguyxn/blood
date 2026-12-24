@@ -114,7 +114,7 @@ priv fn sg_is_tracked_view_text(
     let own = d.type_own[ti]
     if !own.has_str || own.has_param || own.has_closure || own.inline_cell
         || own.kind_refused is .Some(_) || type_has_closure(d, ty)
-        || own_ty_has_param(g.types, ty)
+        || own_ty_has_param(g, d, ty)
     {
         return false
     }
@@ -313,11 +313,20 @@ priv fn sg_spliced_closure_sig_in(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure
     closure_sig_with_tbl(body, owner, body, self_row, env, slot_sigs, self_sig, group_sigs, cap_formal, 255u8, cl.captures.len().to_u32())?
 }
 
-priv fn sg_closure_sig_with_tbl(body: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, target_os_mask: u8) -> blood.FactsSig fails { blood.Unsupported } {
-    closure_sig_with_tbl(body, owner, cl_tbl, self_row, env, slot_sigs, self_sig, group_sigs, cap_formal, target_os_mask, 0u32)?
-}
-
-priv fn closure_sig_with_tbl(body: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, target_os_mask: u8, spliced_captures: u32, local_order: Vec<blood.LocalId> = []) -> blood.FactsSig fails { blood.Unsupported } {
+priv fn closure_sig_with_tbl(
+    body: blood.cfg.Cfg,
+    owner: blood.cfg.Cfg,
+    cl_tbl: blood.cfg.Cfg,
+    self_row: Option<u32>,
+    env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>,
+    cap_formal: Vec<bool>,
+    target_os_mask: u8,
+    spliced_captures: u32,
+    local_order: Vec<blood.LocalId> = [],
+) -> blood.FactsSig fails { blood.Unsupported } {
     let type_memo = type_memo_new()
     let d = build_body_domains_with_memo(body, env, slot_sigs, [], mut type_memo)?
     let cl_seen: Vec<u8> = []

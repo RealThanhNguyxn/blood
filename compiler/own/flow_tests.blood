@@ -12,7 +12,9 @@ priv fn flow_copy_taint_reference(loans: LoanTable, move source: Vec<u64>) -> Ve
         for si in 0..loans.metas.len() {
             if !own_bit(source, 0, si) { continue }
             match loans.metas[si].source {
-                LoanSource.External { origin: blood.OriginSource.Storage { input } } => if input == param { own_set(mut out, 0, li) }
+                .External { origin: .Storage { input, .. } | .Held { input, .. } } => {
+                    if input == param { own_set(mut out, 0, li) }
+                }
                 LoanSource.CopiedStrParam { param: input } | LoanSource.MoveParamStorage { param: input } => if input == param { own_set(mut out, 0, li) }
                 _ => ()
             }
@@ -2206,4 +2208,35 @@ priv fn leak_slice(key: str, move out: [str]) { write_slice(key, move out) }
     let f_ws = solve_flow(pm.cfg, pm.env, dm, m_ws, o_ws)?
     let sig_ws = summarize_body(pm.cfg, pm.env, dm, m_ws, f_ws, o_ws, [])?
     assert !sig_ws.transient.contains(0)
+
+    // `OriginSource.Held` on an open field of a `mut` formal (`p.0`) and `Release.Take` moving out
+    // of a refilled `mut s: str` both propagate `copy_lost`, and `cell_store_at<[str]>(a, move s)`
+    // does not treat `aj == ai` on a moved slice as landed.
+    let mut_src = """
+namespace std
+pub trait Discard {}
+pub trait Clone {}
+namespace std.rt
+pub fn cell_store_at<T: ?Discard>(addr: u64, move val: T) = @intrinsic("cell_store_at")
+pub fn drain_pair<T: std.Clone>(addr: u64, mut p: (T, u64)) {
+    cell_store_at<T>(addr, p.0.clone())
+}
+pub fn take_mut_str(addr: u64, mut s: str) {
+    let old = move s
+    s = ""
+    cell_store_at<str>(addr, move old)
+}
+pub fn stash_slice(addr: u64, move s: [str]) {
+    cell_store_at<[str]>(addr, move s)
+}
+"""
+    let pd = compile_probe_closed(mut_src, ".drain_pair")?
+    assert "pd: ${pd.verdict}" == "pd: accepted"
+    assert probe_summary(pd)?.copy_lost.contains(1)
+    let pt = compile_probe_closed(mut_src, ".take_mut_str")?
+    assert "pt: ${pt.verdict}" == "pt: accepted"
+    assert probe_summary(pt)?.copy_lost.contains(1)
+    let psl = compile_probe_closed(mut_src, ".stash_slice")?
+    assert "psl: ${psl.verdict}" == "psl: accepted"
+    assert probe_summary(psl)?.copy_lost.contains(1)
 }

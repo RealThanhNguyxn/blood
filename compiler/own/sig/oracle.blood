@@ -88,8 +88,27 @@ priv fn build_callee_oracle_rec(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: 
     build_callee_oracle_rec_for_target(g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal, mut seen, mut memo, slot_sigs_seeded, 255u8)?
 }
 
-priv fn build_callee_oracle_rec_for_target(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, mut seen: Vec<u8>, mut memo: TypeMemo, slot_sigs_seeded: bool, target_os_mask: u8, local_order: Vec<blood.LocalId> = []) -> CalleeOracle fails { blood.Unsupported } {
-    let (oracle, keep_slots, keep_env) = build_callee_oracle_core(g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal, mut seen, mut memo, slot_sigs_seeded, target_os_mask, local_order)?
+priv fn build_callee_oracle_rec_for_target(
+    g: blood.cfg.Cfg,
+    owner: blood.cfg.Cfg,
+    cl_tbl: blood.cfg.Cfg,
+    self_row: Option<u32>,
+    env: blood.Sigs,
+    mut domains: BodyDomains,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>,
+    cap_formal: Vec<bool>,
+    mut seen: Vec<u8>,
+    mut memo: TypeMemo,
+    slot_sigs_seeded: bool,
+    target_os_mask: u8,
+    local_order: Vec<blood.LocalId> = [],
+) -> CalleeOracle fails { blood.Unsupported } {
+    let (oracle, keep_slots, keep_env) = build_callee_oracle_core(
+        g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal,
+        mut seen, mut memo, slot_sigs_seeded, target_os_mask, local_order,
+    )?
     if keep_slots { oracle.slot_sigs = slot_sigs.clone() }
     if keep_env { oracle.self_sig = self_sig.clone(); oracle.group_sigs = group_sigs.clone() }
     oracle
@@ -105,7 +124,21 @@ priv fn build_callee_oracle_owned(g: blood.cfg.Cfg, self_row: Option<u32>, env: 
 
 /// The oracle with empty `slot_sigs`/`self_sig`/`group_sigs`, plus whether the caller must keep
 /// `slot_sigs` and whether it must keep `self_sig`/`group_sigs` in it.
-priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, mut seen: Vec<u8>, target_os_mask: u8, local_order: Vec<blood.LocalId> = []) -> (CalleeOracle, bool, bool) fails { blood.Unsupported } {
+priv fn build_callee_oracle_tables(
+    g: blood.cfg.Cfg,
+    owner: blood.cfg.Cfg,
+    cl_tbl: blood.cfg.Cfg,
+    self_row: Option<u32>,
+    env: blood.Sigs,
+    domains: BodyDomains,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>,
+    cap_formal: Vec<bool>,
+    mut seen: Vec<u8>,
+    target_os_mask: u8,
+    local_order: Vec<blood.LocalId> = [],
+) -> (CalleeOracle, bool, bool) fails { blood.Unsupported } {
     let nops = g.ops.rows.len()
     let op_sig_idx: Vec<u32> = Vec.filled(nops, std.u32.MAX)
     let summaries: Vec<blood.FactsSig> = []
@@ -121,6 +154,7 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
     let closure_caps: Vec<Vec<blood.cfg.UseId>> = []
     let caps_built = false
     let closure_changes: Vec<Option<Vec<Vec<blood.ParamPath>>>> = []
+    let fallback_changes: Vec<(u64, Vec<Vec<blood.ParamPath>>)> = []
     let closure_transient: Map<u64, Vec<u32>> = Map.new()
     let closure_kept: Map<u64, Vec<blood.cfg.UseId>> = Map.new()
     let temp_defs: Vec<Option<blood.cfg.OpId>> = []
@@ -205,14 +239,16 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
                             g, captures, cl_tbl.closures.rows[ci], local_order,
                         )
                     if closure_changes[ci] is .None {
-                        let facts: CaptureFacts = if !parity_ok {
-                            // Fail closed without caching untrusted `closure_transient`.
-                            CaptureFacts { changes: sg_default_capture_changes(g, env, captures) }
+                        compiler.grow_to(mut seen, ci + 1, 0u8)
+                        if seen[ci] == 1 { fail sg_malformed(oi.to_u32()) }
+                        if !parity_ok {
+                            // Defer conservative fallback so a mismatched op never poisons a later
+                            // parity-valid op for `ci`, and never cache `closure_transient`.
+                            let fb = sg_default_capture_changes(g, env, captures)
+                            fallback_changes.push((ci, fb))
                         } else {
-                            compiler.grow_to(mut seen, ci + 1, 0u8)
-                            if seen[ci] == 1u8 { fail sg_malformed(oi.to_u32()) }
-                            seen[ci] = 1u8
-                            let res: CaptureFacts = try {
+                            seen[ci] = 1
+                            let facts: CaptureFacts = try {
                                 if cl_tbl.closures.rows[ci].body.blocks.rows.len() != 0 {
                                     let ch_caps = sg_closure_cap_formal_sites(
                                         g, cap_formal, captures,
@@ -234,12 +270,11 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
                                     changes: sg_default_capture_changes(g, env, captures),
                                 }
                             }
-                            seen[ci] = 0u8
-                            res
+                            seen[ci] = 0
+                            let CaptureFacts { changes, transient } = facts
+                            closure_changes[ci] = .Some(changes)
+                            if transient.len() > 0 { closure_transient.insert(ci, transient) }
                         }
-                        let CaptureFacts { changes, transient } = facts
-                        closure_changes[ci] = .Some(changes)
-                        if transient.len() > 0 { closure_transient.insert(ci, transient) }
                     }
                     if parity_ok
                         && closure_transient.get_view(ci) is .Some(transient)
@@ -266,6 +301,11 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
     // `Op.Closure` `sg_closure_unshared` walks after `g.closures` is pruned or drained; `call_captures`
     // stays `has_closures`-only.
     let (keep_slots, keep_env) = sg_oracle_keep_flags(g, env, slot_sigs, has_closures, has_closure_op)
+    for (ci, changes) in move fallback_changes {
+        if ci < closure_changes.len() && closure_changes[ci] is .None {
+            closure_changes[ci] = .Some(move changes)
+        }
+    }
     let closures_from_owner = g.closures.rows.len() == 0 && cl_tbl.closures.rows.len() != 0
     let oracle = CalleeOracle {
         op_args, call_captures, slot_sigs: [], self_sig: .None, group_sigs: [],
@@ -277,8 +317,27 @@ priv fn build_callee_oracle_tables(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tb
 
 /// `build_callee_oracle_tables` plus the post-`seed_oracle` domains; callers that already hold
 /// validated post-seed domains call the tables directly.
-priv fn build_callee_oracle_core(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, cl_tbl: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>, mut seen: Vec<u8>, mut memo: TypeMemo, slot_sigs_seeded: bool, target_os_mask: u8, local_order: Vec<blood.LocalId> = []) -> (CalleeOracle, bool, bool) fails { blood.Unsupported } {
-    let (oracle, keep_slots, keep_env) = build_callee_oracle_tables(g, owner, cl_tbl, self_row, env, domains, slot_sigs, self_sig, group_sigs, cap_formal, mut seen, target_os_mask, local_order)?
+priv fn build_callee_oracle_core(
+    g: blood.cfg.Cfg,
+    owner: blood.cfg.Cfg,
+    cl_tbl: blood.cfg.Cfg,
+    self_row: Option<u32>,
+    env: blood.Sigs,
+    mut domains: BodyDomains,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    self_sig: Option<blood.FactsSig>,
+    group_sigs: Vec<Option<blood.FactsSig>>,
+    cap_formal: Vec<bool>,
+    mut seen: Vec<u8>,
+    mut memo: TypeMemo,
+    slot_sigs_seeded: bool,
+    target_os_mask: u8,
+    local_order: Vec<blood.LocalId> = [],
+) -> (CalleeOracle, bool, bool) fails { blood.Unsupported } {
+    let (oracle, keep_slots, keep_env) = build_callee_oracle_tables(
+        g, owner, cl_tbl, self_row, env, domains, slot_sigs, self_sig, group_sigs, cap_formal,
+        mut seen, target_os_mask, local_order,
+    )?
     domains.seed_oracle(g, env, oracle, mut memo, slot_sigs_seeded)
     (oracle, keep_slots, keep_env)
 }

@@ -227,8 +227,12 @@ priv fn flow_copy_taint_bits(
     let params = Vec.filled((g.header.param_count.to_u64() + 63) / 64, 0u64)
     for si in own_bits(source, loans.metas.len()) {
         match loans.metas[si].source {
-            LoanSource.External { origin: blood.OriginSource.Storage { input } } => own_set(mut params, 0, input.to_u64())
-            LoanSource.CopiedStrParam { param } | LoanSource.MoveParamStorage { param } => own_set(mut params, 0, param.to_u64())
+            .External { origin: .Storage { input, .. } | .Held { input, .. } } => {
+                own_set(mut params, 0, input.to_u64())
+            }
+            .CopiedStrParam { param } | .MoveParamStorage { param } => {
+                own_set(mut params, 0, param.to_u64())
+            }
             _ => ()
         }
     }
@@ -251,12 +255,54 @@ priv enum CopyLossMode { Never, IfUnlanded, Always }
 /// Destination for `flow_call_taint_add`.
 @derive(Copy)
 priv enum TaintTarget { Loss, Direct { into: OwnPathId }, Backing { into: OwnPathId } }
+/// Call-site inputs shared across every non-transient argument in `flow_call_taint_and_lose`.
+priv struct FlowCallTaintCtx {
+    priv g: view blood.cfg.Cfg
+    priv d: view BodyDomains
+    priv loans: view LoanTable
+    priv oracle: view CalleeOracle
+    priv id: blood.cfg.OpId
+    priv args: view Vec<blood.cfg.Arg>
+    priv changes: view Vec<Vec<blood.ParamPath>>
+    priv result: Option<OwnPathId>
+    priv errors: view Vec<OwnPathId>
+}
+/// Whether callee `changes[aj]` records a handle/interior write (non-empty `steps`), covering
+/// moved aggregates with nested `mut`/slice handles (via `move_formal_handle_paths` or callee body
+/// `param_changes`) even when the caller never projects the nested field in its own path tree.
+priv fn flow_changes_has_handle(changes: view Vec<Vec<blood.ParamPath>>, aj: u64) -> bool {
+    if aj >= changes.len() { return false }
+    let row = changes[aj]
+    for pi in 0..row.len() {
+        if row[pi].steps.len() != 0 { return true }
+    }
+    false
+}
+/// Whether `root` or any descendant (not behind `HandleKind.View`) is a writable `Slice` or `Mut`
+/// handle reachable through a `move`d argument.
+priv fn flow_path_has_writable_handle(d: BodyDomains, root: OwnPathId) -> bool {
+    let h = path_handle(d, root)
+    if h is .Slice | .Mut { return true }
+    if h is .View { return false }
+    let ri = blood.Ordinal.index(root)
+    if ri >= d.tree.child_lists.len() || d.tree.child_lists[ri].len() == 0 { return false }
+    let work: Vec<OwnPathId> = [root]
+    while work.len() != 0 {
+        let cur = work.pop() ?? break
+        let ci = blood.Ordinal.index(cur)
+        if ci >= d.tree.child_lists.len() { continue }
+        for child in d.tree.child_lists[ci] {
+            let ch = path_handle(d, child)
+            if ch is .Slice | .Mut { return true }
+            if !(ch is .View) { work.push(child) }
+        }
+    }
+    false
+}
 /// Populates `cached` lazily on the first actual sink or loss site so `cur.parent_reads` is not
 /// disturbed when a call has no copy-holding output and `loss` is `.Never`.
 priv fn flow_call_taint_add(
-    g: blood.cfg.Cfg,
-    d: BodyDomains,
-    loans: LoanTable,
+    ctx: FlowCallTaintCtx,
     mut cur: StateCursor,
     path: OwnPathId,
     extra_loan: Option<blood.cfg.LoanId>,
@@ -264,60 +310,58 @@ priv fn flow_call_taint_add(
     target: TaintTarget,
 ) {
     if cached is .None {
-        cached = .Some(flow_copy_taint_bits(g, d, loans, mut cur, path, extra_loan))
+        cached = .Some(flow_copy_taint_bits(ctx.g, ctx.d, ctx.loans, mut cur, path, extra_loan))
     }
     let .Some(bits) = cached else { return }
     match target {
-        .Direct { into } => flow_path_add_tree(d, mut cur.origins, into, bits)
+        .Direct { into } => flow_path_add_tree(ctx.d, mut cur.origins, into, bits)
         .Backing { into } => {
-            flow_store_backing_at(g, d, loans, mut cur, into, bits, true, .SlotWrite)
+            flow_store_backing_at(ctx.g, ctx.d, ctx.loans, mut cur, into, bits, true, .SlotWrite)
         }
         .Loss => flow_lose(mut cur.origins, bits)
     }
 }
 /// Lazily propagates `CopiedStrParam` taint from `path` (plus optional `extra_loan`) into visible
 /// copy-holding outputs (result, failure exits, `mut` arguments, and writable `move` slice/`mut`
-/// arguments), and loses it under `loss`.
+/// arguments, including nested handles), and loses it under `loss`.
 priv fn flow_call_taint_and_lose(
-    g: blood.cfg.Cfg,
-    d: BodyDomains,
-    loans: LoanTable,
-    oracle: CalleeOracle,
+    ctx: FlowCallTaintCtx,
     mut cur: StateCursor,
-    id: blood.cfg.OpId,
-    args: Vec<blood.cfg.Arg>,
     ai: u64,
-    result: Option<OwnPathId>,
-    errors: Vec<OwnPathId>,
     path: OwnPathId,
     extra_loan: Option<blood.cfg.LoanId>,
     loss: CopyLossMode,
 ) {
     let cached: Option<Vec<u64>> = .None
     let landed = false
-    if result is .Some(root) && flow_holds_text(g, d, root) {
+    if ctx.result is .Some(root) && flow_holds_text(ctx.g, ctx.d, root) {
         let tgt = TaintTarget.Direct { into: root }
-        flow_call_taint_add(g, d, loans, mut cur, path, extra_loan, mut cached, tgt)
+        flow_call_taint_add(ctx, mut cur, path, extra_loan, mut cached, tgt)
         landed = true
     }
-    for eroot in errors {
-        if flow_holds_text(g, d, eroot) {
+    for eroot in ctx.errors.view_of() {
+        if flow_holds_text(ctx.g, ctx.d, eroot) {
             let tgt = TaintTarget.Direct { into: eroot }
-            flow_call_taint_add(g, d, loans, mut cur, path, extra_loan, mut cached, tgt)
+            flow_call_taint_add(ctx, mut cur, path, extra_loan, mut cached, tgt)
             landed = true
         }
     }
-    for aj in 0..args.len() {
-        if !sg_ty_may_hold_copy(g, d, sg_arg_ty(g, args[aj])) { continue }
-        let binder = check_arg_binder(g, oracle, id, aj, args.len())
-        let into_opt = flow_arg_path(g, d, args[aj])
-        let moved_writable = binder == .Move && match into_opt {
-            .Some(into) => path_handle(d, into) is .Slice | .Mut
-            .None => false
-        }
+    let nargs = ctx.args.len()
+    for aj in 0..nargs {
+        if !sg_ty_may_hold_copy(ctx.g, ctx.d, sg_arg_ty(ctx.g, ctx.args[aj])) { continue }
+        let binder = check_arg_binder(ctx.g, ctx.oracle, ctx.id, aj, nargs)
+        let into_opt = flow_arg_path(ctx.g, ctx.d, ctx.args[aj])
+        let moved_writable = binder == .Move && (
+            flow_changes_has_handle(ctx.changes, aj) || match into_opt {
+                .Some(into) => flow_path_has_writable_handle(ctx.d, into)
+                .None => false
+            }
+        )
         if binder != .Mut && !moved_writable { continue }
         if aj == ai {
-            landed = true
+            // Only a `mut` self-receiver counts as already landed; a moved slice/`mut` intrinsic
+            // (e.g. `cell_store_at<[str]>(a, move s)`) must still lose taint under `.IfUnlanded`.
+            if binder == .Mut { landed = true }
             continue
         }
         if into_opt is .Some(into) {
@@ -326,7 +370,7 @@ priv fn flow_call_taint_and_lose(
             } else {
                 .Direct { into }
             }
-            flow_call_taint_add(g, d, loans, mut cur, path, extra_loan, mut cached, tgt)
+            flow_call_taint_add(ctx, mut cur, path, extra_loan, mut cached, tgt)
             landed = true
         }
     }
@@ -336,7 +380,7 @@ priv fn flow_call_taint_and_lose(
         .Never => false
     }
     if should_lose {
-        flow_call_taint_add(g, d, loans, mut cur, path, extra_loan, mut cached, .Loss)
+        flow_call_taint_add(ctx, mut cur, path, extra_loan, mut cached, .Loss)
     }
 }
 /// A callable formal is opaque: its result, the errors its raise exits define (`errors`,
@@ -449,6 +493,9 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
         // summarized closure literal, taint only the captures its body may keep.
         let opaque = flow_call_reaches_callable(g, id, args)
         let lose_if_unlanded = g.ops.rows[oi] is .Intrinsic { .. } && !sig.deterministic
+        let taint_ctx = FlowCallTaintCtx {
+            g, d, loans, oracle, id, args, changes: sig.changes, result, errors,
+        }
         for ai in 0..args.len() {
             let au = ai.to_u32()
             if sig.transient.contains(au) { continue }
@@ -468,10 +515,7 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                     } else {
                         .None
                     }
-                    flow_call_taint_and_lose(
-                        g, d, loans, oracle, mut cur, id, args, ai, result, errors, path,
-                        extra, loss,
-                    )
+                    flow_call_taint_and_lose(taint_ctx, mut cur, ai, path, extra, loss)
                 }
             } else if flow_arg_path(g, d, args[ai]) is .Some(path) {
                 let extra: Option<blood.cfg.LoanId> = match args[ai] {
@@ -481,9 +525,7 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
                     }
                     .Temp { .. } => .None
                 }
-                flow_call_taint_and_lose(
-                    g, d, loans, oracle, mut cur, id, args, ai, result, errors, path, extra, loss,
-                )
+                flow_call_taint_and_lose(taint_ctx, mut cur, ai, path, extra, loss)
             }
         }
         // Stage all deposits against the unmodified pre-escape origin graph for every multi-row or
@@ -932,6 +974,7 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
                 let ws = cur.origins.word_stride.to_u64()
                 let base = off.to_u64()
                 let n = ctx.loans.metas.len()
+                let stripped_mut: Vec<u32> = []
                 for wi in 0..ws {
                     let word = cur.origins.words[base + wi]
                     let rem = word
@@ -939,16 +982,34 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
                         let b = rem.trailing_zeros()
                         let li = (wi << 6) + b
                         if li >= n { break }
-                        if ctx.loans.metas[li].starts is blood.cfg.Point.BlockEntry {
-                            if ctx.loans.metas[li].source is LoanSource.External { origin: blood.OriginSource.Storage { input, steps } } {
-                                if steps.len() == 0 && input >= ctx.loans.spliced_captures && ctx.g.locals.rows[input.to_u64()].binder != blood.Binder.Move {
+                        if ctx.loans.metas[li].starts is .BlockEntry { .. } {
+                            if ctx.loans.metas[li].source is .External {
+                                origin: .Storage { input, steps },
+                            } {
+                                let binder = ctx.g.locals.rows[input.to_u64()].binder
+                                if steps.len() == 0 && input >= ctx.loans.spliced_captures
+                                    && binder != .Move
+                                {
                                     word = word & ~(1u64 << b)
+                                    // Preserve `CopiedStrParam` when taking out of a `mut` formal
+                                    // so refilling the formal and stashing `old` stays tracked.
+                                    if binder == .Mut { stripped_mut.push(input) }
                                 }
                             }
                         }
                         rem = rem & (rem - 1)
                     }
                     cur.origins.words[base + wi] = word
+                }
+                if stripped_mut.len() != 0 {
+                    for copy in ctx.loans.copy_loans {
+                        let cli = blood.Ordinal.index(copy)
+                        if ctx.loans.metas[cli].source is .CopiedStrParam { param }
+                            && stripped_mut.contains(param)
+                        {
+                            own_set(mut cur.origins.words, base, cli)
+                        }
+                    }
                 }
             }
         }

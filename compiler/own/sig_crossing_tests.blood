@@ -3170,7 +3170,7 @@ test "PR-12: evidence validation, state row bounds, and mut-walk nominal failure
     assert !sg_evidence_deterministic(ev_table, env, slot_sigs, 0u32, e5, 0u32, EvidenceRole.TraitOp { op: 9u32 })?
     // Layer receivers accept Any/ServiceOp only; Impl receivers accept Any/TraitOp only.
     let e0 = blood.Ordinal.of<blood.EvidenceId>(0)
-    let svc_role = EvidenceRole.ServiceOp { service: 0, op: 0 }
+    let svc_role = EvidenceRole.ServiceOp { target: .None }
     assert evidence_node_valid(
         env, blood.SlotPath { slots: [2u16] }, [], 0, svc_role, SlotSigCheck.Require, slot_sigs,
     ) is EvidenceNode.Layer { row: 2u32 }

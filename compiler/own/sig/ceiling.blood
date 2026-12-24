@@ -78,10 +78,18 @@ priv fn sg_table_node(types: blood.Types, t: blood.TyId) -> Option<blood.TyNode>
 /// (`sg_trait_op`), so a caller passes a no-copy slice for one (`"#${hex[0..8]}"` into
 /// `Show.show`). An impl that keeps it (`out = s.copy()`) would retain bytes it does not own.
 /// `types` is the trait's type table.
+/// Whether trait op `op` (in its declaring trait's `types` table) takes a plain `mut str` sink
+/// and returns a plain scalar, matching the `Show.show` shape enforced by `impl_op_kept_transient`.
+priv fn sg_op_has_plain_str_sink_shape(op: blood.SigOp, types: blood.Types) -> bool {
+    let sink = op.params.any({ p =>
+        p.binder is .Mut && sg_table_node(types, p.ty) is .Some(.Str)
+    })
+    let scalar = sg_table_node(types, op.ret) is .Some(.Unit | .Bool | .Int | .Float)
+    sink && scalar
+}
+
 pub fn impl_op_kept_transient(op: blood.SigOp, types: blood.Types, sig: blood.FactsSig) -> Option<u32> {
-    let sink = op.params.any(|p| p.binder is blood.Binder.Mut && sg_table_node(types, p.ty) is Option.Some { value: blood.TyNode.Str })
-    let scalar = match sg_table_node(types, op.ret) { Option.Some { value: blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float } => true, _ => false }
-    if !sink || !scalar { return Option<u32>.None }
+    if !sg_op_has_plain_str_sink_shape(op, types) { return .None }
     for i: u64 in 0..op.params.len() {
         if !(op.params[i].binder is blood.Binder.View) || sig.transient.contains(i.to_u32()) { continue }
         let named = for f in op.from { if f.origins.any(|o| o.param.to_u64() == i) { break true } } else { false }

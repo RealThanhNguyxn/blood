@@ -492,7 +492,8 @@ test "body_verify_impl_ops propagates interrupt and copy loss across Impl, Trait
     assert body_verify_impl_ops(
         forward_sig, mut forward_ops, move forward_env, [], .Some(1), mut eff_f, 255,
     ) is .None
-    assert eff_f.deterministic && !eff_f.may_interrupt && !eff_f.may_lose_copy
+    assert eff_f.deterministic && !eff_f.may_interrupt && eff_f.op_may_interrupt.len() == 0
+    assert !eff_f.may_lose_copy
 
     // Layer Required route with no service default is malformed.
     let required_sig = wire_layer_with_routes([.Required])
@@ -511,40 +512,37 @@ test "body_verify_impl_ops propagates interrupt and copy loss across Impl, Trait
 test "body_verify_impl_ops body_impl_op_reach_fixpoint closes sibling and closure may_interrupt and reach edges" {
     // Sibling call op 0 -> op 1: op 1's reach 4 and may_interrupt true flow to op 0.
     let ops: Vec<blood.cfg.Cfg> = [wire_self_call_cfg(1u32), blood.cfg.Cfg { entry: blood.Ordinal.of(0) }]
-    let per_op: Vec<u32> = [0, 4]
-    let per_op_irq: Vec<bool> = [false, true]
-    let per_op_lost: Vec<bool> = [false, true]
-    body_impl_op_reach_fixpoint(
-        ops, [0, 1], [false, false], wire_fixpoint_env(), 1, 0, 8,
-        mut per_op, false, mut per_op_irq, false, mut per_op_lost,
-    )
-    assert per_op == [4, 4] && per_op_irq == [true, true] && per_op_lost == [true, true]
+    let fp = ImplOpFixpoint {
+        full_reach: 8, per_op: [0, 4], per_op_irq: [false, true], per_op_lost: [false, true],
+    }
+    body_impl_op_reach_fixpoint(ops, [0, 1], [false, false], wire_fixpoint_env(), 1, 0, mut fp)
+    assert fp.per_op == [4, 4] && fp.per_op_irq == [true, true] && fp.per_op_lost == [true, true]
 
     // A sibling call inside a nested closure reaches op 1 too.
     let cl_ops: Vec<blood.cfg.Cfg> = [
         wire_closure_call_cfg(1), blood.cfg.Cfg { entry: blood.Ordinal.of(0) },
     ]
-    let cl_per_op: Vec<u32> = [0, 4]
-    let cl_per_op_irq: Vec<bool> = [false, true]
-    let cl_per_op_lost: Vec<bool> = [false, true]
+    let cl_fp = ImplOpFixpoint {
+        full_reach: 8, per_op: [0, 4], per_op_irq: [false, true], per_op_lost: [false, true],
+    }
     body_impl_op_reach_fixpoint(
-        cl_ops, [0, 1], [false, false], wire_fixpoint_env(), 1, 0, 8,
-        mut cl_per_op, false, mut cl_per_op_irq, false, mut cl_per_op_lost,
+        cl_ops, [0, 1], [false, false], wire_fixpoint_env(), 1, 0, mut cl_fp,
     )
-    assert cl_per_op == [4, 4] && cl_per_op_irq == [true, true] && cl_per_op_lost == [true, true]
+    assert cl_fp.per_op == [4, 4] && cl_fp.per_op_irq == [true, true]
+    assert cl_fp.per_op_lost == [true, true]
 
     // Inherited ops fail closed to full_*; normal ops stay narrow. `ops` and `trait_ops_map`
     // name written ops only: written op 1 maps to trait op 1 while op 0 inherits.
     let inherited_ops: Vec<blood.cfg.Cfg> = [sb_unit_cfg()]
-    let inh_per_op: Vec<u32> = [0, 0]
-    let inh_per_op_irq: Vec<bool> = [false, false]
-    let inh_per_op_lost: Vec<bool> = [false, false]
+    let inh_fp = ImplOpFixpoint {
+        full_reach: 8, per_op: [0, 0], full_irq: true, per_op_irq: [false, false],
+        full_lost: true, per_op_lost: [false, false],
+    }
     body_impl_op_reach_fixpoint(
-        inherited_ops, [1], [true, false], wire_fixpoint_env(), 1, 0, 8,
-        mut inh_per_op, true, mut inh_per_op_irq, true, mut inh_per_op_lost,
+        inherited_ops, [1], [true, false], wire_fixpoint_env(), 1, 0, mut inh_fp,
     )
-    assert inh_per_op == [8, 0] && inh_per_op_irq == [true, false]
-    assert inh_per_op_lost == [true, false]
+    assert inh_fp.per_op == [8, 0] && inh_fp.per_op_irq == [true, false]
+    assert inh_fp.per_op_lost == [true, false]
 }
 
 test "body_run_waves publishes blockless step_cfg may_interrupt for nested closures and callee summaries" {

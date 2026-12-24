@@ -177,32 +177,103 @@ priv fn compile_probe_slots(src: str, want: str, slots: ProbeSlots, home: ProbeH
             let callees: Vec<Option<blood.FactsSig>> = []
             for row in env.slot { callees.push(probe_callee(summaries, row)) }
             let summary = Option<blood.FactsSig>.None
-            // An impl or layer item keeps a body per op: probe its first op, and publish no summary
-            // (a caller reaches an impl through its trait or service, never through the item's slot).
             let main = checked.cfg.blocks.rows.len() != 0
-            let body: Option<blood.cfg.Cfg> = if main { Option.Some(checked.cfg.clone()) } else if checked.ops.len() != 0 { Option.Some(checked.ops[0].clone()) } else { Option.None }
-            if body is .Some(cfg) {
-                let body_diags: Vec<blood.Diag> = []
-                let body_v = try {
-                    let facts = check_body_full(cfg.clone(), env, callees, .None)?.facts.sig
-                    if main { summary = .Some(facts) }
-                    "accepted"
-                } catch {
-                    blood.Rejected { diags } => {
-                        let code = blood.code_name(diags[0].code)
-                        body_diags = diags
-                        code
+            let body: Option<blood.cfg.Cfg> = if main {
+                .Some(checked.cfg.clone())
+            } else if checked.ops.len() != 0 {
+                .Some(checked.ops[0].clone())
+            } else {
+                .None
+            }
+            if main {
+                if body is .Some(cfg) {
+                    let body_diags: Vec<blood.Diag> = []
+                    let body_v = try {
+                        let facts = check_body_full(cfg.clone(), env, callees, .None)?.facts.sig
+                        summary = .Some(facts)
+                        "accepted"
+                    } catch {
+                        blood.Rejected { diags } => {
+                            let code = blood.code_name(diags[0].code)
+                            body_diags = diags
+                            code
+                        }
+                        blood.Unsupported { feature, .. } => {
+                            "unsupported:${blood.feature_name(feature)}"
+                        }
                     }
-                    blood.Unsupported { feature, .. } => "unsupported:${blood.feature_name(feature)}"
+                    if name.ends_with(want) {
+                        found = .Some(ProbeBody {
+                            name: name.clone(), cfg: cfg.clone(), env: env.clone(),
+                            callees: callees.clone(), verdict: body_v.clone(), diags: body_diags,
+                        })
+                    }
                 }
+            } else if checked.ops.len() != 0 {
+                let det = true
+                let unshared: Option<blood.NominalOrigin> = .None
+                let may_lost = false
+                let per_op_lost: Vec<bool> = []
+                let body_v = "accepted"
+                let body_diags: Vec<blood.Diag> = []
+                for k in 0..checked.ops.len() {
+                    let op_cfg = checked.ops[k]
+                    if op_cfg.blocks.rows.len() == 0 {
+                        det = false
+                        may_lost = true
+                        per_op_lost.push(true)
+                        continue
+                    }
+                    let op_res: Option<blood.FactsSig> = try {
+                        .Some(check_body_full(op_cfg.clone(), env, callees, .None)?.facts.sig)
+                    } catch {
+                        blood.Rejected { diags } => {
+                            if k == 0 {
+                                body_v = blood.code_name(diags[0].code)
+                                body_diags = diags
+                            }
+                            det = false
+                            may_lost = true
+                            .None
+                        }
+                        blood.Unsupported { feature, .. } => {
+                            if k == 0 { body_v = "unsupported:${blood.feature_name(feature)}" }
+                            det = false
+                            may_lost = true
+                            .None
+                        }
+                    }
+                    match op_res {
+                        .Some(f) => {
+                            if !f.deterministic { det = false }
+                            unshared = unshared_join(unshared, f.unshared_extern)
+                            let lost = f.copy_lost.len() != 0
+                            may_lost = may_lost || lost
+                            per_op_lost.push(lost)
+                        }
+                        .None => per_op_lost.push(true)
+                    }
+                }
+                let agg = empty_sig(0)
+                agg.deterministic = det && unshared is .None
+                agg.unshared_extern = unshared
+                agg.may_lose_copy = may_lost
+                let flat_order = match sig.node {
+                    .Layer { routes, .. } => routes.len() == per_op_lost.len()
+                        && routes.all({ r => r is .Written { .. } })
+                    .Impl { ops: written, .. } => written.len() == per_op_lost.len()
+                        && (for k in 0..written.len() {
+                            if written[k].to_u64() != k { break false }
+                        } else { true })
+                    _ => false
+                }
+                if may_lost && flat_order { agg.op_may_lose_copy = move per_op_lost }
+                agg.hash = sig_hash(agg)
+                summary = .Some(agg)
                 if name.ends_with(want) {
                     found = .Some(ProbeBody {
-                        name: name.clone(),
-                        cfg: cfg.clone(),
-                        env: env.clone(),
-                        callees: callees.clone(),
-                        verdict: body_v.clone(),
-                        diags: body_diags,
+                        name: name.clone(), cfg: checked.ops[0].clone(), env: env.clone(),
+                        callees: callees.clone(), verdict: body_v.clone(), diags: body_diags,
                     })
                 }
             }
@@ -2453,17 +2524,25 @@ priv fn keep(key: str, n: u64, mut out: buf<str>) -> bool {
 priv fn mk() -> str { std.text.concat("ab", "cd") }
 """
 
-priv fn probe_set_slot_sig(mut p: ProbeBody, suffix: str, sig: blood.FactsSig) -> u64 {
+priv fn probe_set_slot_sig_opt(
+    mut p: ProbeBody,
+    suffix: str,
+    sig: Option<blood.FactsSig>,
+) -> u64 {
     for si in 0..p.env.slot.len() {
         let row = p.env.slot[si]
         if row != std.u32.MAX && row.to_u64() < p.env.names.len()
             && p.env.names[row.to_u64()].ends_with(suffix) && si < p.callees.len()
         {
-            p.callees[si] = .Some(sig.clone())
+            p.callees[si] = sig.clone()
             return row.to_u64()
         }
     }
     std.u64.MAX
+}
+
+priv fn probe_set_slot_sig(mut p: ProbeBody, suffix: str, sig: blood.FactsSig) -> u64 {
+    probe_set_slot_sig_opt(mut p, suffix, .Some(sig.clone()))
 }
 
 /// Regression for https://github.com/anomalyco/blood/issues/459.
@@ -2567,6 +2646,7 @@ priv fn resolve_stateful(path: str) -> PhysResolve {
 """
     let rp_missing = compile_probe_closed_home(fs_src, ".resolve_phys")?
     assert rp_missing.verdict == "accepted"
+    let _ = probe_set_slot_sig_opt(mut rp_missing, "StatelessLayer", .None)
     assert probe_summary(rp_missing)?.copy_lost == [0]
 
     let dummy_sub = blood.DefSubject.Definition { hi: 0, lo: 0 }
@@ -2712,28 +2792,157 @@ priv fn check_det(key: str) -> bool { apply(1) { n => Lookup.tag(0u64, key).len(
     let nd_tr_sig = probe_summary(nd_tr)?
     assert nd_tr_sig.copy_lost.len() == 0 && nd_tr_sig.transient.contains(0)
 
-    // A scalar-returning non-failing trait impl with a missing summary (`Unknown`) stays transient
-    // (matching recursive self-calls), while a published dirty impl (`Dirty`) drops `transient`.
+    // A published clean scalar-returning trait impl stays transient, while both an absent
+    // `slot_sigs` row and a published dirty impl fail closed (`.Dirty`).
     let sc_tr_src = """
 ${CAPTURE_PRE}
 priv trait SvcLen { fn size(x: Self) -> u64 }
 impl SvcLen for str { fn size(x: str) -> u64 { x.len() } }
 priv fn call_len(k: str) -> u64 { SvcLen.size(k) }
 """
-    let sc_miss = compile_probe_closed(sc_tr_src, ".call_len")?
-    assert "sc_miss: ${sc_miss.verdict}" == "sc_miss: accepted"
-    assert probe_summary(sc_miss)?.transient.contains(0)
-    let sc_dirty = sc_miss.clone()
-    for si in 0..sc_dirty.env.slot.len() {
-        let row = sc_dirty.env.slot[si]
-        if row != std.u32.MAX && row.to_u64() < sc_dirty.env.sig_count()
-            && sc_dirty.env.sig_view(row.to_u64()).node is .Impl { .. }
+    let sc_pub = compile_probe_closed(sc_tr_src, ".call_len")?
+    assert "sc_pub: ${sc_pub.verdict}" == "sc_pub: accepted"
+    assert probe_summary(sc_pub)?.transient.contains(0)
+    let sc_miss = sc_pub.clone()
+    let sc_dirty = sc_pub.clone()
+    for si in 0..sc_pub.env.slot.len() {
+        let row = sc_pub.env.slot[si]
+        if row != std.u32.MAX && row.to_u64() < sc_pub.env.sig_count()
+            && sc_pub.env.sig_view(row.to_u64()).node is .Impl { .. }
         {
+            sc_miss.callees[si] = .None
             sc_dirty.callees[si] = .Some(dirty_impl.clone())
         }
     }
+    let sc_miss_sig = probe_summary(sc_miss)?
+    assert sc_miss_sig.copy_lost == [0] && !sc_miss_sig.transient.contains(0)
     let sc_dirty_sig = probe_summary(sc_dirty)?
     assert sc_dirty_sig.copy_lost == [0] && !sc_dirty_sig.transient.contains(0)
+
+    // Self/sibling calls inside an impl see an absent self summary (`slot_sigs[impl] == .None` ->
+    // `.Dirty`), so passing a borrowed local slice is rejected with `view_escapes` instead of being
+    // treated as `transient`.
+    let sib_src = """
+${CAPTURE_PRE}
+priv trait SibT { fn clean(x: Self) -> u64; fn dirty(x: Self, s: str) -> u64 }
+impl SibT for u64 {
+    fn clean(x: u64) -> u64 { x }
+    fn dirty(x: u64, s: str) -> u64 { x + s.len() }
+}
+priv fn call_sib(x: u64) -> u64 { let l = mk(); SibT.dirty(x, l[1..]) }
+"""
+    let sib_p = compile_probe_closed(sib_src, ".call_sib")?
+    assert "sib_pub: ${sib_p.verdict}" == "sib_pub: accepted"
+    for si in 0..sib_p.env.slot.len() {
+        let row = sib_p.env.slot[si]
+        if row != std.u32.MAX && row.to_u64() < sib_p.env.sig_count()
+            && sib_p.env.sig_view(row.to_u64()).node is .Impl { .. }
+        {
+            sib_p.callees[si] = .None
+        }
+    }
+    assert "sib_none: ${probe_actual(sib_p)}" == "sib_none: view_escapes"
+
+    // Generic `mut out: U` instantiated to `str` does not match `Show.show`'s plain `mut str`
+    // shape in the declaring trait's `sig.types`, and a concrete dirty impl is never overridden.
+    let put_src = """
+${CAPTURE_PRE}
+priv trait PutU<U> { fn put(x: Self, s: str, mut out: U) }
+priv struct Holder { pub f: fn(str) -> u64 }
+impl PutU<str> for Holder {
+    fn put(x: Holder, s: str, mut out: str) { let g = x.f; let _ = g(s); out = "ok" }
+}
+priv fn wrap_put(h: Holder, key: str, mut out: str) { PutU.put(h, key, mut out) }
+priv fn bad_put(h: Holder, mut out: str) { let l = mk(); PutU.put(h, l[1..], mut out) }
+"""
+    let wp = compile_probe_closed(put_src, ".wrap_put")?
+    assert "wp: ${wp.verdict}" == "wp: accepted"
+    let wp_sig = probe_summary(wp)?
+    assert wp_sig.copy_lost.contains(1) && !wp_sig.transient.contains(1)
+    assert probe_actual(compile_probe_closed(put_src, ".bad_put")?) == "view_escapes"
+
+    // `Show.show`-shaped plain `mut out: str` trait: under open `Evidence.Bound` (`.Unknown`), the
+    // `view` receiver stays transient while the unchecked `mut out: str` sink stays out of
+    // `transient` and enters `copy_lost`; a dirty/missing concrete impl is never overridden.
+    let show_src = """
+${CAPTURE_PRE}
+priv trait MyShow { fn show(x: Self, mut out: str) }
+priv struct DirtyShow { pub f: fn(str) -> u64 }
+impl MyShow for DirtyShow {
+    fn show(x: DirtyShow, mut out: str) { let g = x.f; let _ = g(out.clone()); out = "ok" }
+}
+priv fn bound_show<T: MyShow>(x: T, mut out: str) { MyShow.show(x, mut out) }
+priv fn dirty_show(x: DirtyShow, mut out: str) { MyShow.show(x, mut out) }
+"""
+    let bs = compile_probe_closed(show_src, ".bound_show")?
+    assert "bs: ${bs.verdict}" == "bs: accepted"
+    let bs_sig = probe_summary(bs)?
+    assert bs_sig.transient.contains(0) && !bs_sig.transient.contains(1)
+    assert bs_sig.copy_lost.contains(1)
+    let ds = compile_probe_closed(show_src, ".dirty_show")?
+    assert "ds: ${ds.verdict}" == "ds: accepted"
+    let ds_sig = probe_summary(ds)?
+    assert !ds_sig.transient.contains(1) && ds_sig.copy_lost.contains(1)
+
+    // A clean trait op taking a writable `move out: [str]` or a moved aggregate holding a nested
+    // writable handle (`WrapSl { s: [str] }`) marks `sink = true` and propagates copy taint to the
+    // handle backing even when the caller never projects the nested field directly.
+    let mv_sink_src = """
+${CAPTURE_PRE}
+priv struct WrapSl { pub s: [str] }
+priv trait WriteSl { fn store(x: Self, s: str, move out: [str]) }
+impl WriteSl for u64 { fn store(x: u64, s: str, move out: [str]) { let _ = x; out[0] = s.clone() } }
+priv trait WriteWrap { fn store(x: Self, s: str, move w: WrapSl) }
+impl WriteWrap for u64 {
+    fn store(x: u64, s: str, move w: WrapSl) { let _ = x; w.s[0] = s.clone() }
+}
+priv fn fwd_sl(key: str, move out: [str]) { WriteSl.store(0u64, key, move out) }
+priv fn fwd_wrap(key: str, move w: WrapSl) { WriteWrap.store(0u64, key, move w) }
+priv fn fwd_wrap_arr(key: str, mut out: [str]) {
+    let w = WrapSl { s: out }
+    WriteWrap.store(0u64, key, move w)
+}
+priv fn bad_wrap_arr(mut out: [str]) {
+    let l = mk()
+    fwd_wrap_arr(l[1..], mut out)
+}
+"""
+    let fsl = compile_probe_closed(mv_sink_src, ".fwd_sl")?
+    assert "fsl: ${fsl.verdict}" == "fsl: accepted"
+    assert !probe_summary(fsl)?.transient.contains(0)
+    let fw = compile_probe_closed(mv_sink_src, ".fwd_wrap")?
+    assert "fw: ${fw.verdict}" == "fw: accepted"
+    assert !probe_summary(fw)?.transient.contains(0)
+    let fwr = compile_probe_closed(mv_sink_src, ".fwd_wrap_arr")?
+    assert "fwr: ${fwr.verdict}" == "fwr: accepted"
+    assert !probe_summary(fwr)?.transient.contains(0)
+    assert probe_actual(compile_probe_closed(mv_sink_src, ".bad_wrap_arr")?) == "view_escapes"
+
+    // `sg_fails_may_hold_copy` rejects a non-plain nominal at the root (via `sg_frame_no_handle`),
+    // while accepting an empty plain error struct.
+    let err_ok = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Struct {
+            origin: blood.NominalOrigin { a: 901, b: 1 }, fields: [], ownership: .Copy,
+            interior_mut: false,
+        },
+    }
+    let err_handle = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Struct {
+            origin: blood.STD_FFI_CSTR_ORIGIN, fields: [], ownership: .Copy, interior_mut: false,
+        },
+    }
+    let svc_err = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Service { origin: blood.NominalOrigin { a: 901, b: 2 }, ops: [], foreign: false },
+    }
+    let err_env = blood.Sigs {
+        slot: [0, 1, 2], defs: Vec.filled(3, blood.zero_hash()),
+        sigs: [svc_err, err_ok, err_handle], edges: [[.Some(1), .Some(2)], [], []],
+    }
+    assert !sg_fails_may_hold_copy(blood.zero_hash(), err_env, 0, [blood.SlotPath { slots: [0] }])
+    assert sg_fails_may_hold_copy(blood.zero_hash(), err_env, 0, [blood.SlotPath { slots: [1] }])
 
     let tr2_src = """
 ${CAPTURE_PRE}
@@ -3051,8 +3260,8 @@ priv fn task_unwrap<T, E>(move t: Task<T, E>) -> TaskInner<T, E> = @intrinsic("a
 pub fn join_ok<T>(move t: Task<T, NoError>) -> T {
     let d = task_unwrap<T, NoError>(move t)
     match d.out {
-        std.Option.Some { value: v } => v
-        std.Option.None => std.rt.cell_load_at<T>(d.cell)
+        .Some(v) => v
+        .None => std.rt.cell_load_at<T>(d.cell)
     }
 }
 pub fn stash_pair<T>(addr: u64, move p: (std.Option<Task<u64, NoError>>, T)) {

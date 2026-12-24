@@ -444,58 +444,25 @@ priv fn type_has_scope_frame(d: BodyDomains, ty: blood.TyId) -> bool {
     ti < d.type_own.len() && d.type_own[ti].is_scope_frame
 }
 
-/// Whether `ty` syntactically reaches any `TyNode.Param` or `TyNode.Infer`, including behind
-/// `View`, `Mut`, `Slice`, `Buf`, `Named.args`, `Fn`, and `Closure`. Fails closed on OOB.
-priv fn own_ty_has_param(types: blood.Types, ty: blood.TyId) -> bool {
-    let nodes = types.nodes
-    let n = nodes.len()
-    let start = blood.Ordinal.index(ty)
-    if start >= n { return true }
-    if nodes[start] is .Unit | .Never | .Bool | .Int | .Float | .Str { return false }
-    if nodes[start] is .Param { .. } | .Infer { .. } { return true }
-    if !nodes.any({ node => node is .Param { .. } | .Infer { .. } }) { return false }
-    let seen = Vec.filled(n, false)
-    let work: Vec<u64> = [start]
-    seen[start] = true
-    while work.len() != 0 {
-        let cur = work.pop() ?? break
-        match nodes[cur] {
-            .Unit | .Never | .Bool | .Int | .Float | .Str | .Variant { .. } => ()
-            .Param { .. } | .Infer { .. } => return true
-            .Slice { elem } | .Array { elem, .. } | .Buf { elem }
-                | .View { elem } | .Mut { elem } | .Simd { lane: elem, .. } =>
-            {
-                let ei = blood.Ordinal.index(elem)
-                if ei >= n { return true }
-                if !seen[ei] { seen[ei] = true; work.push(ei) }
-            }
-            .Tuple { items } | .Named { args: items, .. } => {
-                for item in items {
-                    let ii = blood.Ordinal.index(item)
-                    if ii >= n { return true }
-                    if !seen[ii] { seen[ii] = true; work.push(ii) }
-                }
-            }
-            .Fn { params, ret } | .Closure { params, ret, .. } => {
-                for p in params {
-                    let pi = blood.Ordinal.index(p.ty)
-                    if pi >= n { return true }
-                    if !seen[pi] { seen[pi] = true; work.push(pi) }
-                }
-                let ri = blood.Ordinal.index(ret)
-                if ri >= n { return true }
-                if !seen[ri] { seen[ri] = true; work.push(ri) }
-            }
-        }
+/// Whether `ty` in `g.types` syntactically reaches a `Param`, `Infer`, or out-of-bounds child
+/// `TyId` (including behind `View`, `Mut`, `Slice`, `Buf`, `Named.args`, `Fn`, and `Closure`),
+/// reading `d.type_param_map` in O(1) when built.
+@inline
+priv fn own_ty_has_param(g: blood.cfg.Cfg, d: BodyDomains, ty: blood.TyId) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= g.types.nodes.len() { return true }
+    match d.type_param_map {
+        .None => false
+        .Ready { bits } => ti >= bits.len() || bits[ti]
+        .Unbuilt => sg_ty_has_param(g.types, ty, false)
     }
-    false
 }
 
 /// Whether `ty` can hold text or an unconstrained type parameter (including behind `View`, `Mut`,
 /// `Slice`, or `Buf`) and therefore participates in `CopiedStrParam` / `copy_lost` tracking.
 @inline
 priv fn sg_ty_may_hold_copy(g: blood.cfg.Cfg, d: BodyDomains, ty: blood.TyId) -> bool {
-    sg_has_str(d, ty) || own_ty_has_param(g.types, ty)
+    sg_has_str(d, ty) || own_ty_has_param(g, d, ty)
 }
 
 @inline
@@ -633,33 +600,110 @@ priv fn param_has_scope_frame(g: blood.cfg.Cfg, d: BodyDomains, param: u64) -> b
     type_has_scope_frame(d, g.locals.rows[param].ty)
 }
 
-/// Whether `root` in a signature's own type table names any `TyNode.Param` or a trait's
-/// `Self` (empty-slot `TyNode.Named`), visiting each row once.
+/// Pushes direct child `TyId`s of `node` into `work`, returning `true` when `node` directly
+/// introduces a `Param`, `Infer`, trait `Self` (empty-slot `Named`), or out-of-bounds child `TyId`.
+priv fn sg_ty_node_has_param_or_oob(
+    node: blood.TyNode,
+    n: u64,
+    is_trait: bool,
+    mut work: Vec<u64>,
+) -> bool {
+    match node {
+        .Param { .. } | .Infer { .. } => true
+        .Slice { elem } | .Array { elem, .. } | .Buf { elem } | .View { elem } | .Mut { elem }
+            | .Simd { lane: elem, .. } =>
+        {
+            let k = blood.Ordinal.index(elem)
+            if k >= n { true } else { work.push(k); false }
+        }
+        .Named { slot, args } => {
+            if is_trait && slot.slots.len() == 0 { return true }
+            for a in args {
+                let k = blood.Ordinal.index(a)
+                if k >= n { return true }
+                work.push(k)
+            }
+            false
+        }
+        .Tuple { items } => {
+            for it in items {
+                let k = blood.Ordinal.index(it)
+                if k >= n { return true }
+                work.push(k)
+            }
+            false
+        }
+        .Fn { params, ret } | .Closure { params, ret, .. } => {
+            for fp in params {
+                let k = blood.Ordinal.index(fp.ty)
+                if k >= n { return true }
+                work.push(k)
+            }
+            let rk = blood.Ordinal.index(ret)
+            if rk >= n { true } else { work.push(rk); false }
+        }
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Variant { .. } => false
+    }
+}
+
+/// Whether `root` in `types` syntactically reaches any `Param`, `Infer`, trait `Self` (when
+/// `is_trait`), or out-of-bounds `TyId`. Fails closed (`true`) on out-of-range indices.
 priv fn sg_ty_has_param(types: blood.Types, root: blood.TyId, is_trait: bool) -> bool {
-    let seen: Vec<bool> = Vec.filled(types.nodes.len(), false)
-    let work: Vec<blood.TyId> = [root]
-    loop (i: u64 = 0) {
-        if i >= work.len() { break false }
-        let k = blood.Ordinal.index(work[i])
-        if k < seen.len() && !seen[k] {
-            seen[k] = true
-            match types.nodes[k] {
-                blood.TyNode.Param { .. } => break true
-                blood.TyNode.Slice { elem } | blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem }
-                | blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => work.push(elem)
-                blood.TyNode.Simd { lane, .. } => work.push(lane)
-                blood.TyNode.Named { slot, args } => {
-                    if is_trait && slot.slots.len() == 0 { break true }
-                    for a in args { work.push(a) }
-                }
-                blood.TyNode.Tuple { items } => for it in items { work.push(it) }
-                blood.TyNode.Fn { params, ret } | blood.TyNode.Closure { params, ret, .. } => {
-                    for fp in params { work.push(fp.ty) }
-                    work.push(ret)
-                }
-                _ => ()
+    let n = types.nodes.len()
+    let start = blood.Ordinal.index(root)
+    if start >= n { return true }
+    let seen = Vec.filled(n, false)
+    let work: Vec<u64> = [start]
+    seen[start] = true
+    while work.len() != 0 {
+        let k = work.pop() ?? break
+        let before = work.len()
+        if sg_ty_node_has_param_or_oob(types.nodes[k], n, is_trait, mut work) { return true }
+        let write = before
+        for j in before..work.len() {
+            let child = work[j]
+            if !seen[child] {
+                seen[child] = true
+                work[write] = child
+                write += 1
             }
         }
-        continue(i + 1)
+        work.truncate(write)
     }
+    false
+}
+
+/// Precomputes `sg_ty_has_param(types, i, false)` for every `i < types.nodes.len()` in one
+/// linear-space pass, returning `.None` without allocating when no node names a param, infer var,
+/// or out-of-bounds child `TyId`.
+priv fn build_type_param_map(types: blood.Types) -> TypeParamMap {
+    let n = types.nodes.len()
+    let scratch: Vec<u64> = []
+    let any_hit = for i in 0..n {
+        scratch.truncate(0)
+        if sg_ty_node_has_param_or_oob(types.nodes[i], n, false, mut scratch) { break true }
+    } else { false }
+    if !any_hit { return .None }
+    let bits = Vec.filled(n, false)
+    let rev: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+    let work: Vec<u64> = []
+    for i in 0..n {
+        scratch.truncate(0)
+        if sg_ty_node_has_param_or_oob(types.nodes[i], n, false, mut scratch) {
+            bits[i] = true
+            work.push(i)
+        } else {
+            for child in scratch { rev[child].push(i) }
+        }
+    }
+    while work.len() != 0 {
+        let cur = work.pop() ?? break
+        for parent in rev[cur] {
+            if !bits[parent] {
+                bits[parent] = true
+                work.push(parent)
+            }
+        }
+    }
+    .Ready { bits }
 }

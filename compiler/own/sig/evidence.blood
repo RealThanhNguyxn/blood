@@ -103,28 +103,69 @@ priv fn sg_ty_no_handle(
             let _ = safe_nodes.insert(a)
             true
         }
-        blood.TyNode.Named | blood.TyNode.Variant => {
-            let id = try { tm_open(dh, types, env, 0, mut m, a)? } catch { blood.Unsupported { .. } => return false }
-            if safe_frames.contains(id) { return true }
-            if visiting.contains(id) { return false }
-            let ki = id.to_u64()
-            if ki >= m.keys.len() { return false }
-            let TypeTable.Sig { row } = m.keys[ki].table else { return false }
-            let r = row.to_u64()
-            if r >= env.sig_count() { return false }
-            let sig = env.sig_view(r)
-            if m.keys[ki].args.len() != sig.generics.len() { return false }
-            if env.shell(r) is Option.Some { return false }
-            if sig_origin(sig) is Option.Some { value: origin } {
-                if sg_is_nonplain_origin(origin) { return false }
+        .Named { .. } | .Variant { .. } => {
+            let id = try { tm_open(dh, types, env, 0, mut m, a)? } catch {
+                blood.Unsupported { .. } => return false
             }
-            visits += 1u64
-            visiting.push(id)
-            let scope = m.keys[ki].scope
-            let ok = match sig.node {
-                .Struct { fields, ownership, interior_mut, .. } => {
-                    if interior_mut || (allow_text && ownership.is_linear()) { false } else {
-                        for f in fields {
+            sg_frame_no_handle(
+                dh, types, env, mut m, mut safe_frames, mut visiting, mut safe_nodes,
+                mut visits, id, depth, mode,
+            )
+        }
+        _ => false
+    }
+}
+
+/// Shared nominal-frame check for `sg_ty_no_handle` and `sg_fails_may_hold_copy`: verifies
+/// arity, rejects opaque shells, cycles, and `sg_is_nonplain_origin` (including at the root of a
+/// `fails` type), and walks `.Struct`, `.Enum`, and `.Refined` bodies under `mode`.
+priv fn sg_frame_no_handle(
+    dh: blood.Hash,
+    types: blood.Types,
+    env: blood.Sigs,
+    mut m: TypeMemo,
+    mut safe_frames: Set<u32>,
+    mut visiting: Vec<u32>,
+    mut safe_nodes: Set<ArgKey>,
+    mut visits: u64,
+    id: u32,
+    depth: u32,
+    mode: PlainWalkMode,
+) -> bool {
+    if safe_frames.contains(id) { return true }
+    if visiting.contains(id) { return false }
+    let ki = id.to_u64()
+    if ki >= m.keys.len() { return false }
+    let TypeTable.Sig { row } = m.keys[ki].table else { return false }
+    let r = row.to_u64()
+    if r >= env.sig_count() { return false }
+    let sig = env.sig_view(r)
+    if m.keys[ki].args.len() != sig.generics.len() { return false }
+    if env.shell(r) is .Some(_) { return false }
+    if sig_origin(sig) is .Some(origin) && sg_is_nonplain_origin(origin) { return false }
+    let allow_text = mode is .TrackedViewText
+    visits += 1
+    visiting.push(id)
+    let scope = m.keys[ki].scope
+    let ok = match sig.node {
+        .Struct { fields, ownership, interior_mut, .. } => {
+            if interior_mut || (allow_text && ownership.is_linear()) { false } else {
+                for f in fields {
+                    if !sg_ty_no_handle(
+                        dh, types, env, mut m, mut safe_frames, mut visiting,
+                        mut safe_nodes, mut visits, id, f.ty, depth + 1, mode,
+                    ) {
+                        break false
+                    }
+                } else { true }
+            }
+        }
+        .Enum { variants, ownership } => {
+            let bad_scope = scope is .One { index: v } && v >= variants.len()
+            if (allow_text && ownership.is_linear()) || bad_scope { false } else {
+                for vi in 0..variants.len() {
+                    if scope is .Any || (scope is .One { index: v } && v == vi) {
+                        let v_ok = for f in variants[vi].fields {
                             if !sg_ty_no_handle(
                                 dh, types, env, mut m, mut safe_frames, mut visiting,
                                 mut safe_nodes, mut visits, id, f.ty, depth + 1, mode,
@@ -132,40 +173,20 @@ priv fn sg_ty_no_handle(
                                 break false
                             }
                         } else { true }
+                        if !v_ok { break false }
                     }
-                }
-                .Enum { variants, ownership } => {
-                    let bad_scope = scope is VariantScope.One { index: v } && v >= variants.len()
-                    if (allow_text && ownership.is_linear()) || bad_scope { false } else {
-                        for vi in 0..variants.len() {
-                            if scope is VariantScope.Any
-                                || (scope is VariantScope.One { index: v } && v == vi)
-                            {
-                                let v_ok = for f in variants[vi].fields {
-                                    if !sg_ty_no_handle(
-                                        dh, types, env, mut m, mut safe_frames, mut visiting,
-                                        mut safe_nodes, mut visits, id, f.ty, depth + 1, mode,
-                                    ) {
-                                        break false
-                                    }
-                                } else { true }
-                                if !v_ok { break false }
-                            }
-                        } else { true }
-                    }
-                }
-                .Refined { base } => sg_ty_no_handle(
-                    dh, types, env, mut m, mut safe_frames, mut visiting, mut safe_nodes,
-                    mut visits, id, base, depth + 1, mode,
-                )
-                _ => false
+                } else { true }
             }
-            visiting.truncate(visiting.len() - 1)
-            if ok { let _ = safe_frames.insert(id) }
-            ok
         }
+        .Refined { base } => sg_ty_no_handle(
+            dh, types, env, mut m, mut safe_frames, mut visiting, mut safe_nodes,
+            mut visits, id, base, depth + 1, mode,
+        )
         _ => false
     }
+    visiting.truncate(visiting.len() - 1)
+    if ok { let _ = safe_frames.insert(id) }
+    ok
 }
 
 /// Whether `ty` evaluated in `TypeMemo` frame `home` qualifies as strictly plain immutable layer
@@ -227,7 +248,7 @@ pub fn layer_state_params_plain(g: blood.cfg.Cfg, env: blood.Sigs, from_param: u
 @derive(Copy)
 priv enum CalleeOpKind { None, ServiceOp { service: u16, op: u32 }, TraitOp { op: u32 }, Invalid }
 
-/// Slot-summary policy shared by `evidence_node_valid` and `sg_evidence_valid`:
+/// Slot-summary policy shared by `evidence_node_valid` and `sg_evidence_valid_state`:
 /// - `Skip`: header/arity only (still rejects `sg_is_host_io_layer` and `ambient_caps != 0`).
 /// - `Require`: deterministic, shareable summaries, rejecting host I/O layers and `ambient_caps`.
 /// - `CopyClean`: hidden-copy-retention check; allows `sg_is_host_io_layer` (including sealed
@@ -257,61 +278,52 @@ priv fn sg_slot_sig_deterministic(env: blood.Sigs, slot_sigs: Vec<Option<blood.F
     cs.deterministic && cs.unshared_extern is Option.None
 }
 
-/// Copy-retention verdict for an evidence node or subtree under `SlotSigCheck.CopyClean`:
-/// - `Clean`: resolved, shareable, and proven copy-clean on the selected op (or all ops).
-/// - `Unknown`: otherwise valid, but reached an open `Evidence.Bound` or absent `slot_sigs` row
-///   (e.g. a recursive self-call inside an impl before its summary is published).
-/// - `Dirty`: known `may_lose_copy`, `unshared_extern`, stateful/parameterized layer, truncated
-///   `op_may_lose_copy`, or malformed/unresolved evidence.
+/// Copy-retention verdict for an evidence node or subtree:
+/// - `Clean`: resolved, shareable, and valid on the selected op (or all ops).
+/// - `Unknown`: strictly an open `Evidence.Bound` row under `SlotSigCheck.CopyClean`.
+/// - `Dirty`: absent `slot_sigs` row, `may_lose_copy`, `unshared_extern`, stateful or
+///   parameterized layer, truncated `op_may_lose_copy`, or malformed/unresolved evidence.
 @derive(Copy)
 priv enum EvidenceCopyState { Clean, Unknown, Dirty }
 
-/// Classifies `slot` (resolved to `row`) against its published summary in `slot_sigs`.
-/// Neither `Layer` nor `Impl` requires `cs.deterministic`: generic impls (such as `bind.Pack` for
-/// `Vec<T>` or `Map`-backed impls) are non-deterministic due to `Evidence.Bound` calls even when
-/// no op loses a copy, while hidden retention (including stored `Fn` fields, `Mutex`, `Channel`,
-/// open services, and missing/bodiless ops) sets `may_lose_copy` / `op_may_lose_copy` directly.
-priv fn sg_slot_sig_copy_state(
+/// Whether `slot` (resolved to `row`) has a published shareable summary whose selected op (or all
+/// ops when `role` is `.Any` or `op_may_lose_copy` is absent/mismatched) has no hidden copy loss.
+/// Missing `slot_sigs` rows fail closed (`false`). Neither `Layer` nor `Impl` requires
+/// `cs.deterministic` (generic impls are non-deterministic due to `Evidence.Bound` calls even when
+/// clean), while `cs.unshared_extern` stays conservative because unshared `extern service`s name
+/// thread-unsafe / process-global FFI layers rather than stateless providers.
+priv fn sg_slot_sig_copy_clean(
     env: blood.Sigs,
     slot_sigs: Vec<Option<blood.FactsSig>>,
     slot: blood.SlotPath,
     row: u32,
     role: EvidenceRole,
-) -> EvidenceCopyState {
-    let .Some(si) = impl_evidence_slot(env, slot) else { return .Dirty }
-    if si >= slot_sigs.len() { return .Dirty }
-    let .Some(cs) = slot_sigs[si] else { return .Unknown }
-    if cs.unshared_extern is .Some(_) { return .Dirty }
-    let clean = match env.sig_view(row.to_u64()).node {
+) -> bool {
+    let .Some(si) = impl_evidence_slot(env, slot) else { return false }
+    if si >= slot_sigs.len() { return false }
+    let .Some(cs) = slot_sigs[si] else { return false }
+    if cs.unshared_extern is .Some(_) { return false }
+    match env.sig_view(row.to_u64()).node {
         .Layer { routes, .. } => {
-            if !cs.may_lose_copy { true }
-            else if role is .ServiceOp { service, op }
-                && routes.len() != 0
-                && cs.op_may_lose_copy.len() == routes.len()
-                && blood.layer_op_index(env, slot, service, op) is .Some(flat)
-            {
-                flat.to_u64() < cs.op_may_lose_copy.len() && !cs.op_may_lose_copy[flat.to_u64()]
-            } else {
-                false
-            }
+            if !cs.may_lose_copy { return true }
+            let .ServiceOp { target: .Some((service, op)) } = role else { return false }
+            if routes.len() == 0 || cs.op_may_lose_copy.len() != routes.len() { return false }
+            let .Some(flat) = blood.layer_op_index(env, slot, service, op) else { return false }
+            flat.to_u64() < cs.op_may_lose_copy.len() && !cs.op_may_lose_copy[flat.to_u64()]
         }
         .Impl { target, .. } => {
-            if !cs.may_lose_copy { true }
-            else if role is .TraitOp { op }
-                && select_impl_op(env, row, target, .Some(op)) is .Some((_, decl_len))
-            {
-                cs.op_may_lose_copy.len() == decl_len && !cs.op_may_lose_copy[op.to_u64()]
-            } else {
-                false
+            if !cs.may_lose_copy { return true }
+            let .TraitOp { op } = role else { return false }
+            let .Some((_, decl_len)) = select_impl_op(env, row, target, .Some(op)) else {
+                return false
             }
+            cs.op_may_lose_copy.len() == decl_len && !cs.op_may_lose_copy[op.to_u64()]
         }
         _ => false
     }
-    if clean { .Clean } else { .Dirty }
 }
 
 /// Applies `sig_check` to a `Layer` or `Impl` node's published summary in `slot_sigs`.
-/// Returns `.Unknown` only for `.CopyClean` when an otherwise in-range `slot_sigs` row is `.None`.
 priv fn sg_slot_sig_matches(
     env: blood.Sigs,
     slot_sigs: Vec<Option<blood.FactsSig>>,
@@ -319,11 +331,11 @@ priv fn sg_slot_sig_matches(
     row: u32,
     role: EvidenceRole,
     sig_check: SlotSigCheck,
-) -> EvidenceCopyState {
+) -> bool {
     match sig_check {
-        .Skip => .Clean
-        .Require => if sg_slot_sig_deterministic(env, slot_sigs, slot) { .Clean } else { .Dirty }
-        .CopyClean => sg_slot_sig_copy_state(env, slot_sigs, slot, row, role)
+        .Skip => true
+        .Require => sg_slot_sig_deterministic(env, slot_sigs, slot)
+        .CopyClean => sg_slot_sig_copy_clean(env, slot_sigs, slot, row, role)
     }
 }
 
@@ -360,20 +372,20 @@ priv fn evidence_impl_idx(ev_table_len: u64, n: u32, ev: blood.EvidenceId, depth
 
 /// Outcome of validating one concrete `Evidence.Impl` node's header and arity.
 @derive(Copy)
-priv enum EvidenceNode { Invalid, Ok, Layer { row: u32 }, MissingSig }
+priv enum EvidenceNode { Invalid, Ok, Layer { row: u32 } }
 
 /// Position of an evidence row during validation: `ServiceOp` and `TraitOp` are direct
 /// `Callee.Op` receivers (`ei == 0`); `Any` covers bounds (`ei > 0`), `Callee.Slot`, and nested `inner`.
+/// `ServiceOp.target` carries `Some((service_slot, op))` when per-op `op_may_lose_copy` lookup is
+/// available, or `None` for whole-layer checks.
 @derive(Copy)
-priv enum EvidenceRole { Any, ServiceOp { service: u16, op: u32 }, TraitOp { op: u32 } }
+priv enum EvidenceRole { Any, ServiceOp { target: Option<(u16, u32)> }, TraitOp { op: u32 } }
 
-/// Validate one `Evidence.Impl` node for `sg_evidence_state_plain` and `sg_evidence_deterministic`:
-/// resolves `slot` to an in-range non-host-I/O `sig`, checks `args.len() == sig.generics.len()`,
-/// `ambient_caps == 0`, optional `sg_slot_sig_deterministic` (on `Layer` and `Impl` only),
-/// `SigNode.Impl` target-trait / `role` op membership / `op_needs.len()`, `inner_len` against
-/// bounds + pure needs (with `role` per-op fallback on `Impl`), and structural marker `Trait`
-/// (empty `ops`/`defaults`, `EvidenceRole.Any` only). Rejects cross-kind roles: `Layer` accepts
-/// `Any`/`ServiceOp` only and `Impl` accepts `Any`/`TraitOp` only.
+/// Validate one `Evidence.Impl` node under `sig_check` (`SlotSigCheck`): resolves `slot` to an
+/// in-range `sig`, checks `args.len() == sig.generics.len()`, host-I/O lineage and `ambient_caps`
+/// (under `Skip`/`Require`) or stateless unparameterized `Layer` (under `CopyClean`), slot-summary
+/// matching via `sg_slot_sig_matches`, `Impl` target-trait / op membership / `op_needs.len()`,
+/// `inner_len` against bounds + pure needs, and structural marker `Trait` (`Any` only).
 priv fn evidence_node_valid(
     env: blood.Sigs,
     slot: blood.SlotPath,
@@ -401,17 +413,15 @@ priv fn evidence_node_valid(
             } else if ambient_caps != 0 {
                 return .Invalid
             }
-            let sig_state = sg_slot_sig_matches(env, slot_sigs, slot, row, role, sig_check)
-            if sig_state is .Dirty { return .Invalid }
+            if !sg_slot_sig_matches(env, slot_sigs, slot, row, role, sig_check) { return .Invalid }
             let .Some(ev_needs) = sg_needs_pure_count(env, row, needs) else { return .Invalid }
             if inner_len != bounds + ev_needs || args.len() != sig.generics.len() {
                 return .Invalid
             }
-            if sig_state is .Unknown { .MissingSig } else { .Layer { row } }
+            .Layer { row }
         }
         blood.SigNode.Impl { target, ops, op_needs, .. } => {
-            let sig_state = sg_slot_sig_matches(env, slot_sigs, slot, row, role, sig_check)
-            if sig_state is .Dirty { return .Invalid }
+            if !sg_slot_sig_matches(env, slot_sigs, slot, row, role, sig_check) { return .Invalid }
             if args.len() != sig.generics.len() { return .Invalid }
             let .Some(tr) = blood.sig_walk(env, row, target, 0) else { return .Invalid }
             if tr.to_u64() >= env.sig_count() { return .Invalid }
@@ -437,7 +447,7 @@ priv fn evidence_node_valid(
                     ok_len = inner_len == bounds + op_n
                 }
             }
-            if !ok_len { .Invalid } else if sig_state is .Unknown { .MissingSig } else { .Ok }
+            if ok_len { .Ok } else { .Invalid }
         }
         blood.SigNode.Trait { ops, defaults, .. } => {
             if role is EvidenceRole.Any && blood.structural_trait_sig(sig) && sig.generics.len() == 0 && ops.len() == 0 && defaults.len() == 0 && args.len() == 1 && inner_len == 0 {
@@ -468,7 +478,7 @@ priv fn sg_evidence_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood
     if depth > MAX_TYPE_DEPTH || i >= g.evidence.len() { return false }
     let blood.Evidence.Impl { slot, args, inner } = g.evidence[i] else { return false }
     match evidence_node_valid(env, slot, args, inner.len(), role, sig_check, slot_sigs) {
-        .Invalid | .MissingSig => return false
+        .Invalid => return false
         EvidenceNode.Ok => ()
         EvidenceNode.Layer { row } => {
             let blood.SigNode.Layer { state, .. } = env.sig_view(row.to_u64()).node else { return false }
@@ -492,7 +502,7 @@ priv fn sg_evidence_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood
 priv fn spliced_call_recv_role(env: blood.Sigs, callee: blood.Callee) -> Option<EvidenceRole> {
     match sg_callee_op_kind(env, callee) {
         CalleeOpKind.TraitOp { op } => Option.Some { value: EvidenceRole.TraitOp { op } },
-        .ServiceOp { service, op } => .Some(.ServiceOp { service, op }),
+        .ServiceOp { service, op } => .Some(.ServiceOp { target: .Some((service, op)) }),
         CalleeOpKind.None => Option.Some { value: EvidenceRole.Any },
         CalleeOpKind.Invalid => Option<EvidenceRole>.None
     }
@@ -619,18 +629,10 @@ pub fn cfg_has_elided_nonplain_layer_state(g: blood.cfg.Cfg, env: blood.Sigs) ->
     false
 }
 
-/// Whether evidence row `ev` (and every nested `inner` row) names only resolved pure-Blood
-/// `layer`/`impl` providers with a published deterministic, shareable summary in `slot_sigs`,
-/// zero `ambient_caps`, only non-foreign `Service` `needs`, matching `inner` arity, and no
-/// built-in host I/O layer lineage. Validation delegates to `evidence_node_valid`, which
-/// enforces `args.len() == sig.generics.len()`, `SigNode.Impl` target-trait membership of
-/// `role`'s `op` (when `TraitOp`) plus `op_needs.len()` and the per-op/union need shapes,
-/// checks `slot_sigs` on `Layer`/`Impl` only, and accepts a structural marker
-/// `SigNode.Trait` (empty `ops` and `defaults`) only under `EvidenceRole.Any`, skipping
-/// `slot_sigs`. Open `Bound` rows, missing summaries, and truncated or unresolved tables fail
-/// closed (`false`); depth overflow and out-of-range evidence ids fail `sg_malformed(n)`.
-/// Recursive `evidence_node_valid` walk over `ev` and every nested `inner` row under `sig_check`.
-priv fn sg_evidence_valid(
+/// Recursive three-state `evidence_node_valid` walk over `ev` and every nested `inner` row under
+/// `sig_check`. Returns `.Unknown` only for `Evidence.Bound` under `SlotSigCheck.CopyClean`;
+/// absent `slot_sigs`, invalid nodes, and malformed headers return `.Dirty`.
+priv fn sg_evidence_valid_state(
     ev_table: Vec<blood.Evidence>,
     env: blood.Sigs,
     slot_sigs: Vec<Option<blood.FactsSig>>,
@@ -639,22 +641,32 @@ priv fn sg_evidence_valid(
     depth: u32,
     role: EvidenceRole,
     sig_check: SlotSigCheck,
-) -> bool fails { blood.Unsupported } {
+) -> EvidenceCopyState fails { blood.Unsupported } {
     let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
-    let .Impl { slot, args, inner } = ev_table[i] else { return false }
-    if evidence_node_valid(env, slot, args, inner.len(), role, sig_check, slot_sigs)
-        is .Invalid | .MissingSig
-    {
-        return false
+    let .Impl { slot, args, inner } = ev_table[i] else {
+        return if sig_check is .CopyClean { .Unknown } else { .Dirty }
     }
+    if evidence_node_valid(env, slot, args, inner.len(), role, sig_check, slot_sigs) is .Invalid {
+        return .Dirty
+    }
+    let state = EvidenceCopyState.Clean
     for child in inner {
-        if !sg_evidence_valid(ev_table, env, slot_sigs, n, child, depth + 1, .Any, sig_check)? {
-            return false
+        match sg_evidence_valid_state(
+            ev_table, env, slot_sigs, n, child, depth + 1, .Any, sig_check,
+        )? {
+            .Dirty => return .Dirty
+            .Unknown => state = .Unknown
+            .Clean => ()
         }
     }
-    true
+    state
 }
 
+/// Whether evidence row `ev` (and every nested `inner` row) names only resolved pure-Blood
+/// `layer`/`impl` providers with a published deterministic, shareable summary in `slot_sigs`,
+/// zero `ambient_caps`, only non-foreign `Service` `needs`, matching `inner` arity, and no
+/// built-in host I/O layer lineage. Open `Bound` rows, missing summaries, and truncated or
+/// unresolved tables fail closed (`false`); depth overflow or OOB ids fail `sg_malformed(n)`.
 priv fn sg_evidence_deterministic(
     ev_table: Vec<blood.Evidence>,
     env: blood.Sigs,
@@ -664,40 +676,11 @@ priv fn sg_evidence_deterministic(
     depth: u32,
     role: EvidenceRole,
 ) -> bool fails { blood.Unsupported } {
-    sg_evidence_valid(ev_table, env, slot_sigs, n, ev, depth, role, .Require)?
-}
-
-/// Recursive `evidence_node_valid` walk under `SlotSigCheck.CopyClean`, preserving the
-/// distinction between `Unknown` (`Bound` or absent `slot_sigs`) and `Dirty`.
-priv fn sg_evidence_copy_state(
-    ev_table: Vec<blood.Evidence>,
-    env: blood.Sigs,
-    slot_sigs: Vec<Option<blood.FactsSig>>,
-    n: u32,
-    ev: blood.EvidenceId,
-    depth: u32,
-    role: EvidenceRole,
-) -> EvidenceCopyState fails { blood.Unsupported } {
-    let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
-    let .Impl { slot, args, inner } = ev_table[i] else { return .Unknown }
-    let state: EvidenceCopyState = match evidence_node_valid(
-        env, slot, args, inner.len(), role, .CopyClean, slot_sigs,
-    ) {
-        .Invalid => return .Dirty
-        .MissingSig => .Unknown
-        .Ok | .Layer { .. } => .Clean
-    }
-    for child in inner {
-        match sg_evidence_copy_state(ev_table, env, slot_sigs, n, child, depth + 1, .Any)? {
-            .Dirty => return .Dirty
-            .Unknown => state = .Unknown
-            .Clean => ()
-        }
-    }
-    state
+    sg_evidence_valid_state(ev_table, env, slot_sigs, n, ev, depth, role, .Require)? is .Clean
 }
 
 /// Combined `EvidenceCopyState` across every evidence row of a non-foreign service or trait op.
+/// Empty `evidence` fails closed (`.Dirty`), matching `sg_op_deterministic`.
 priv fn sg_op_evidence_copy_state(
     ev_table: Vec<blood.Evidence>,
     env: blood.Sigs,
@@ -708,16 +691,20 @@ priv fn sg_op_evidence_copy_state(
     which: u32,
     evidence: Vec<blood.EvidenceId>,
 ) -> EvidenceCopyState fails { blood.Unsupported } {
+    if evidence.len() == 0 { return .Dirty }
     let state = EvidenceCopyState.Clean
     for ei in 0..evidence.len() {
         let role: EvidenceRole = if ei == 0 && service {
-            .ServiceOp { service: svc_slot, op: which }
+            .ServiceOp { target: .Some((svc_slot, which)) }
         } else if ei == 0 {
             .TraitOp { op: which }
         } else {
             .Any
         }
-        match sg_evidence_copy_state(ev_table, env, slot_sigs, n, evidence[ei], 0, role)? {
+        let st = sg_evidence_valid_state(
+            ev_table, env, slot_sigs, n, evidence[ei], 0, role, .CopyClean,
+        )?
+        match st {
             .Dirty => return .Dirty
             .Unknown => state = .Unknown
             .Clean => ()
@@ -727,7 +714,7 @@ priv fn sg_op_evidence_copy_state(
 }
 
 /// Whether any failure type in `fails` (resolved from `row`) can hold text, a type parameter, a
-/// handle, or an unresolved/shell/generic nominal. Fails closed (`true`).
+/// handle, or an unresolved/shell/generic/non-plain nominal. Fails closed (`true`).
 priv fn sg_fails_may_hold_copy(
     dh: blood.Hash,
     env: blood.Sigs,
@@ -743,46 +730,13 @@ priv fn sg_fails_may_hold_copy(
     let visits: u64 = 0
     for fp in fails {
         let .Some(fr) = blood.row_from(env, row, fp) else { return true }
-        let fru = fr.to_u64()
-        if fru >= env.sig_count() || env.shell(fru) is .Some(_) { return true }
-        let fsig = env.sig_view(fru)
-        if fsig.generics.len() != 0 { return true }
-        let home = tm_intern(
-            mut m, FrameKey { table: .Sig { row: fr }, scope: .Any, args: [] },
-        )
-        let ok = match fsig.node {
-            .Struct { fields, interior_mut, .. } => {
-                if interior_mut { false } else {
-                    for f in fields {
-                        if !sg_ty_no_handle(
-                            dh, empty_types, env, mut m, mut safe_frames, mut visiting,
-                            mut safe_nodes, mut visits, home, f.ty, 0,
-                        ) {
-                            break false
-                        }
-                    } else { true }
-                }
-            }
-            .Enum { variants, .. } => {
-                for v in variants {
-                    let v_ok = for f in v.fields {
-                        if !sg_ty_no_handle(
-                            dh, empty_types, env, mut m, mut safe_frames, mut visiting,
-                            mut safe_nodes, mut visits, home, f.ty, 0,
-                        ) {
-                            break false
-                        }
-                    } else { true }
-                    if !v_ok { break false }
-                } else { true }
-            }
-            .Refined { base } => sg_ty_no_handle(
-                dh, empty_types, env, mut m, mut safe_frames, mut visiting, mut safe_nodes,
-                mut visits, home, base, 0,
-            )
-            _ => false
+        let home = tm_intern(mut m, FrameKey { table: .Sig { row: fr }, scope: .Any, args: [] })
+        if !sg_frame_no_handle(
+            dh, empty_types, env, mut m, mut safe_frames, mut visiting, mut safe_nodes,
+            mut visits, home, 0, .NoHandle,
+        ) {
+            return true
         }
-        if !ok { return true }
     }
     false
 }
@@ -805,15 +759,16 @@ priv fn sg_op_deterministic(
     if evidence.len() == 0 { return false }
     for ei in 0..evidence.len() {
         let role: EvidenceRole = if ei == 0 && service {
-            .ServiceOp { service: 0, op: which }
+            .ServiceOp { target: .None }
         } else if ei == 0 {
             .TraitOp { op: which }
         } else {
             .Any
         }
-        if !sg_evidence_valid(g.evidence, env, slot_sigs, n, evidence[ei], 0, role, .Require)? {
-            return false
-        }
+        let st = sg_evidence_valid_state(
+            g.evidence, env, slot_sigs, n, evidence[ei], 0, role, .Require,
+        )?
+        if !(st is .Clean) { return false }
     }
     if args.len() != param_count + state_count { return false }
     if param_count == args.len() { return true }

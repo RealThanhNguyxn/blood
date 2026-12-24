@@ -79,15 +79,22 @@ priv fn sg_trait_op(
     // layer's state. Such an argument is kept. A plain `mut out: str` only
     // gains bytes appended to it, so `"#${hex[0..8]}"` lends its slice to `Show.show`; an impl
     // that keeps such an argument instead is refused (`impl_op_kept_transient`).
+    // Check the `Show.show` plain `mut str` sink shape against the declaring trait's `sig.types`
+    // (matching `impl_op_kept_transient`), never against an instantiated caller type argument.
+    let plain_str_sink_shape = !service && sg_op_has_plain_str_sink_shape(method, sig.types)
     let sink = false
-    let plain_str_sink = false
     for j in 0..method.params.len() {
-        if !(method.params[j].binder is .Mut) || j >= args.len() { continue }
+        if j >= args.len() { continue }
+        let binder = method.params[j].binder
         let sty = sg_arg_ty(g, args[j])
-        let sti = blood.Ordinal.index(sty)
-        let plain = sti < g.types.nodes.len() && g.types.nodes[sti] is .Str
-        if plain { plain_str_sink = true }
-        else if sg_ty_may_hold_copy(g, domains, sty) { sink = true }
+        if !sg_ty_may_hold_copy(g, domains, sty) { continue }
+        if binder is .Mut {
+            let plain_decl = plain_str_sink_shape
+                && sg_table_node(sig.types, method.params[j].ty) is .Some(.Str)
+            if !plain_decl { sink = true }
+        } else if binder is .Move && j < changes.len() && changes[j].len() != 0 {
+            sink = true
+        }
     }
     let unshared_ext: Option<blood.NominalOrigin> = .None
     for ev in evidence {
@@ -96,7 +103,7 @@ priv fn sg_trait_op(
         )
     }
     let ev_state: EvidenceCopyState = if state_count > 0 || unshared_ext is .Some(_)
-        || evidence.len() == 0 || args.len() != method.params.len()
+        || args.len() != method.params.len()
     {
         .Dirty
     } else {
@@ -105,20 +112,16 @@ priv fn sg_trait_op(
         )?
     }
     let may_hide = !(ev_state is .Clean)
-    let dti = blood.Ordinal.index(dst)
-    let dst_scalar = dti < g.types.nodes.len()
-        && g.types.nodes[dti] is .Unit | .Bool | .Int | .Float
     let fails_keeps = sg_fails_may_hold_copy(g.header.hash, env, row, method.fails)
-    // Open `Evidence.Bound` scalar-returning non-failing traits (e.g. `Eq.eq`, `Hash.hash`,
-    // `Ord.cmp`) and trait impls whose summary is not yet present (e.g. recursive self-calls)
-    // keep their existing transient contract; `Show.show`-shaped plain `mut str` sink traits are
-    // additionally enforced by `impl_op_kept_transient`. Open/dirty services, concrete dirty trait
-    // impls, and ops whose `fails` type may hold text/generics drop `transient` before `copy_lost`.
-    let proven_transient_trait = !service && !sink && plain_str_sink && dst_scalar && !fails_keeps
+    // Open `Evidence.Bound` non-text-returning (`!sg_ty_may_hold_copy(dst)`), non-failing traits
+    // (e.g. `Eq.eq`, `Hash.hash`, `Ord.cmp`, and `Show.show`'s `.View` formals via
+    // `impl_op_kept_transient`) keep their existing transient contract so generic `Map`/`Set`
+    // lookups remain usable on views and slices. `.Dirty` (including absent `slot_sigs`,
+    // `may_lose_copy`, `unshared_extern`, or malformed evidence) is never overridden.
     let hidden_keeps = match ev_state {
         .Clean => false
         .Unknown => service
-        .Dirty => service || !proven_transient_trait
+        .Dirty => true
     }
     let keeps = sg_ty_may_hold_copy(g, domains, dst) || sink || state_count > 0
         || fails_keeps || hidden_keeps
@@ -130,7 +133,13 @@ priv fn sg_trait_op(
     let transient: Vec<u32> = []
     for i in 0..args.len() {
         let moved = i < method.params.len() && method.params[i].binder is .Move
-        let copied = keeps && sg_ty_may_hold_copy(g, domains, sg_arg_ty(g, args[i]))
+        // `impl_op_kept_transient` checks only `.View` formals, so the `mut str` sink itself stays
+        // out of `transient` (and enters `copy_lost`) whenever `may_hide` holds.
+        let unchecked_mut_sink = may_hide && plain_str_sink_shape && i < method.params.len()
+            && method.params[i].binder is .Mut
+            && sg_table_node(sig.types, method.params[i].ty) is .Some(.Str)
+        let copied = (keeps || unchecked_mut_sink)
+            && sg_ty_may_hold_copy(g, domains, sg_arg_ty(g, args[i]))
         if (!moved || joins) && !copied
             && !sg_sources_name(result, i)
             && !sg_escapes_name(escapes, i)

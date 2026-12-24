@@ -668,6 +668,7 @@ priv fn build_body_domains_in(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Ve
         param_scope_frame: origins.param_scope_frame,
         type_scope_frame: origins.type_scope_frame,
         type_task: origins.type_task,
+        type_param_map: build_type_param_map(g.types),
         type_closure: origins.type_closure,
         type_is_closure: origins.type_is_closure,
         path_closure: origins.path_closure,
