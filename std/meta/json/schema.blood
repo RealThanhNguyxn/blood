@@ -8,7 +8,7 @@ priv enum JsonUnknownFields {
     Deny,
 }
 
-priv fn JsonUnknownFields.of(header: JsonHeaderPolicy) -> JsonUnknownFields {
+priv fn JsonUnknownFields.from_header(header: JsonHeaderPolicy) -> JsonUnknownFields {
     if header.deny_unknown_fields { .Deny } else { .Allow }
 }
 
@@ -396,7 +396,7 @@ priv fn json_schema_enum_expr(
         let never = json_schema_set_expr(mut b, cx, base, "not", any_val)
         return json_schema_with_doc(mut b, cx, never, doc)
     }
-    let unknown = JsonUnknownFields.of(header)
+    let unknown = JsonUnknownFields.from_header(header)
     let wire_names: Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
     json_check_unique_variants(variants, wire_names)?
     let plans: Vec<JsonPlan> = []
@@ -481,7 +481,7 @@ pub fn std.meta.derive_json_schema(s: std.meta.Schema) -> std.meta.DerivePlan fa
         json_schema_refuse_cycle(s, target_info)?
         match target_info.shape {
             .Struct { fields, .. } => {
-                let unknown = JsonUnknownFields.of(header)
+                let unknown = JsonUnknownFields.from_header(header)
                 let plan = json_plan_record(mut b, s, fields, s.target.id, .Some(s.target))?
                 json_refuse_deny_flatten(plan, target_info.name, header.deny_unknown_fields)?
                 if unknown is .Deny {
