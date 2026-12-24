@@ -632,18 +632,19 @@ test "Tasks.Deterministic.yield_now lets a ready sibling run between two steps o
 }
 
 /// One schedule of a cap-2 scope: a child that finishes at once, one that sleeps a virtual hour,
-/// then a third. The clock when the third fork gets its slot says whether the finished child's
-/// slot was recycled or the fork queued behind the newest child; the sum says which children ran.
+/// then a third. The elapsed clock when the third fork gets its slot says whether the finished
+/// child's slot was recycled or the fork queued behind the newest child; the sum says which children ran.
 priv fn det_slot_round(seed: u64) -> (u64, u64) {
     fiber_seed(seed)
     provide { Tasks.Deterministic, SimClock } {
         let ran = ScopeCell { cell: 0u64 }
         let ran_at = cell_addr(ran)
+        let start = std.sys.Clock.now()
         scope(max_concurrency = 2) {
             let quick = fork { let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 1u64, std.sync.Ordering.AcqRel) }
             let slow = fork { fiber_sleep(3600000000000u64) }
             let third = fork { let _ = std.rt.atomic_fetch_add_at<u64>(ran_at, 10u64, std.sync.Ordering.AcqRel) }
-            let at = std.sys.Clock.now()
+            let at = std.sys.Clock.now() - start
             let _ = Task.join(move quick)
             let _ = Task.join(move slow)
             let _ = Task.join(move third)
