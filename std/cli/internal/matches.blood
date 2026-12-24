@@ -242,7 +242,7 @@ pub fn groups(m: cli.Matches, cmd: cli.CmdId, field: str) -> Vec<Vec<str>> {
 
 /// Every active occurrence of a 2-arity option `field` of `cmd`, in order, each decoded as `T`.
 /// Honors `--no-<option>` resets and refuses any occurrence that does not hold two values.
-pub fn tuples<T: cli.Value>(m: cli.Matches, cmd: cli.CmdId, field: str) -> Vec<T> fails { cli.ValueError } {
+pub fn typed_pairs<T: cli.Value>(m: cli.Matches, cmd: cli.CmdId, field: str) -> Vec<T> fails { cli.ValueError } {
     let rows: Vec<Vec<str>> = cli.internal.groups(m, cmd, field)
     let out: Vec<T> = Vec.with_capacity(rows.len())
     for row in mut rows {

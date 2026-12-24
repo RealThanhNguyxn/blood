@@ -458,7 +458,7 @@ test "matches readers preserve reset, env, empty-env, and default precedence" {
     assert ukrp.len() == 1 && ukrp[0].0 == "b" && ukrp[0].1.eq_bytes(b"/p_\xfe")
 }
 
-test "cli.internal.tuples rejects non-2-token rows and honors resets without single-string fallback" {
+test "cli.internal.typed_pairs rejects non-2-token rows and honors resets without single-string fallback" {
     let spec: cli.Spec = cli.root("app", "")
     let arg_id: cli.ArgId = cli.arg(mut spec, cli.ROOT_CMD, "limit", cli.Kind.Many, cli.Attrs {
         role: cli.ArgRole.Option { long: "limit", arity: 2, default: .Some("ignored") },
@@ -468,7 +468,7 @@ test "cli.internal.tuples rejects non-2-token rows and honors resets without sin
         cli.Matches { spec: spec.clone(), hits: [], path: [0] },
         [cli.EnvVal { name: "APP_LIMIT", value: "ignored" }],
     )
-    let empty: Vec<(str, u64)> = cli.internal.tuples<(str, u64)>(absent, cli.ROOT_CMD, "limit")?
+    let empty: Vec<(str, u64)> = cli.internal.typed_pairs<(str, u64)>(absent, cli.ROOT_CMD, "limit")?
     assert empty == []
 
     let unindexed: cli.Matches = cli.Matches {
@@ -481,7 +481,7 @@ test "cli.internal.tuples rejects non-2-token rows and honors resets without sin
         ],
         path: [0],
     }
-    let decoded: Vec<(str, u64)> = cli.internal.tuples<(str, u64)>(unindexed, cli.ROOT_CMD, "limit")?
+    let decoded: Vec<(str, u64)> = cli.internal.typed_pairs<(str, u64)>(unindexed, cli.ROOT_CMD, "limit")?
     assert decoded == [("cpu", 4u64), ("mem", 512u64)]
 
     for bad_hit in [
@@ -491,7 +491,7 @@ test "cli.internal.tuples rejects non-2-token rows and honors resets without sin
     ] {
         let m: cli.Matches = cli.Matches { spec: spec.clone(), hits: [bad_hit.clone()], path: [0] }
         let err: str = try {
-            let _: Vec<(str, u64)> = cli.internal.tuples<(str, u64)>(m, cli.ROOT_CMD, "limit")?
+            let _: Vec<(str, u64)> = cli.internal.typed_pairs<(str, u64)>(m, cli.ROOT_CMD, "limit")?
             "ok"
         } catch {
             cli.ValueError { text, expected, .. } => "${text}|${expected}",
@@ -499,6 +499,7 @@ test "cli.internal.tuples rejects non-2-token rows and honors resets without sin
         assert err.ends_with("|two values")
     }
 }
+
 priv fn required_env_spec() -> cli.Spec {
     let s = cli.root("reqenv", "")
     let _ = cli.arg(mut s, cli.ROOT_CMD, "token", cli.Kind.One, cli.Attrs {

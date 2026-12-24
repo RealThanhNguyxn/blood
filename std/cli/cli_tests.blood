@@ -1546,7 +1546,7 @@ priv fn mk_cli_schema(move shape: std.meta.DefShape, move extra_types: Vec<std.m
         "cli.internal.raw_operands", "cli.internal.raw_operand", "cli.internal.raw_operand_one",
         "cli.internal.os_paths", "cli.internal.os_path", "cli.internal.os_path_one",
         "cli.internal.os_path_pairs", "cli.internal.os_path_pair", "cli.internal.os_path_pair_one",
-        "cli.internal.pairs", "cli.internal.pair", "cli.internal.pair_one", "cli.internal.groups", "cli.internal.group",
+        "cli.internal.pairs", "cli.internal.pair", "cli.internal.pair_one", "cli.internal.groups", "cli.internal.group", "cli.internal.typed_pairs",
         "cli.count_hits", "cli.internal.count_u8", "cli.internal.count_u16", "cli.internal.count_u32",
         "cli.chosen", "cli.internal.cmd_name", "cli.internal.is_default_cmd", "cli.invalid", "cli.conflicts_of", "cli.internal.last", "cli.last_of",
         "cli.Spec", "cli.Matches", "cli.Usage", "cli.root", "cli.match_env_bytes", "cli.report",
@@ -1814,42 +1814,33 @@ priv fn default_typed_fallback() -> Vec<(str, u64)> {
 @derive(cli.Command)
 pub struct TypedPairCli {
     @cli.Command(short: "l", arity: 2, value_name: "NAME N", negate: "--no-limit")
-    limit: Vec<(str, u64)>,
+    pub limit: Vec<(str, u64)>,
     @cli.Command(arity: 2, value_name: "X Y")
-    point: Vec<(u64, u64)>,
+    pub point: Vec<(u64, u64)>,
     @cli.Command(arity: 2, value_name: "KEY DELTA")
-    shift: Vec<(str, i64)>,
+    pub shift: Vec<(str, i64)>,
     @cli.Command(arity: 2, value_name: "NAME PATH")
-    raw_pair: Vec<(str, std.path.OsPath)>,
+    pub raw_pair: Vec<(str, std.path.OsPath)>,
     @cli.Command(arity: 2, value_name: "ID PATH")
-    id_path: Vec<(u64, std.path.OsPath)>,
+    pub id_path: Vec<(u64, std.path.OsPath)>,
     @cli.Command(arity: 2, value_name: "K V")
-    fallback: Vec<(str, u64)> = default_typed_fallback(),
+    pub fallback: Vec<(str, u64)> = default_typed_fallback(),
 }
 
 @derive(cli.Command)
 pub struct NonPairArityCli {
-    no_arity: Vec<(str, u64)>,
+    pub no_arity: Vec<(str, u64)>,
     @cli.Command(arity: 1)
-    one_arity: Vec<(str, u64)>,
+    pub one_arity: Vec<(str, u64)>,
     @cli.Command(arity: 3)
-    three_arity: Vec<(str, u64)>,
+    pub three_arity: Vec<(str, u64)>,
     @cli.Command(arity: 4)
-    four_arity: Vec<(str, u64)>,
+    pub four_arity: Vec<(str, u64)>,
 }
 
-priv fn typed_pair_err(argv: Vec<str>) -> str {
+priv fn parse_error<T: cli.Command>(argv: Vec<str>) -> str {
     try {
-        let _ = cli.parse_versioned<cli.tests.TypedPairCli>("tool", "", argv)?
-        "ok"
-    } catch {
-        cli.Usage { message, .. } => cli.tests.head(message),
-    }
-}
-
-priv fn non_pair_err(argv: Vec<str>) -> str {
-    try {
-        let _ = cli.parse_versioned<cli.tests.NonPairArityCli>("tool", "", argv)?
+        let _ = cli.parse_versioned<T>("tool", "", argv)?
         "ok"
     } catch {
         cli.Usage { message, .. } => cli.tests.head(message),
@@ -1942,33 +1933,33 @@ test "derived repeated arity-2 typed pair options parse repeatedly and preserve 
 }
 
 test "derived repeated arity-2 typed pair options reject bad values, short occurrences, and non-2 arities" {
-    assert typed_pair_err(["--limit", "cpu", "nope"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit", "cpu", "nope"])
         == "invalid value 'nope' for '--limit <NAME> <N>': expected a number"
-    assert typed_pair_err(["--limit", "cpu", "4", "--limit", "mem", "nope"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit", "cpu", "4", "--limit", "mem", "nope"])
         == "invalid value 'nope' for '--limit <NAME> <N>': expected a number"
-    assert typed_pair_err(["--limit", "cpu", "nope", "--limit", "mem", "4"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit", "cpu", "nope", "--limit", "mem", "4"])
         == "invalid value 'nope' for '--limit <NAME> <N>': expected a number"
-    assert typed_pair_err(["--limit", "cpu", "-1"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit", "cpu", "-1"])
         == "invalid value '-1' for '--limit <NAME> <N>': expected a number"
-    assert typed_pair_err(["--point", "bad", "2"])
+    assert parse_error<cli.tests.TypedPairCli>(["--point", "bad", "2"])
         == "invalid value 'bad' for '--point <X> <Y>': expected a number"
-    assert typed_pair_err(["--point", "1", "bad"])
+    assert parse_error<cli.tests.TypedPairCli>(["--point", "1", "bad"])
         == "invalid value 'bad' for '--point <X> <Y>': expected a number"
-    assert typed_pair_err(["--limit", "cpu"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit", "cpu"])
         == "2 values are required for '--limit <NAME> <N>' but only 1 was supplied"
-    assert typed_pair_err(["--limit", "cpu", "4", "--limit", "mem"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit", "cpu", "4", "--limit", "mem"])
         == "2 values are required for '--limit <NAME> <N>' but only 1 was supplied"
-    assert typed_pair_err(["--limit"])
+    assert parse_error<cli.tests.TypedPairCli>(["--limit"])
         == "2 values are required for '--limit <NAME> <N>' but none were supplied"
 
     // Non-2 arities stay on the generic `Value` path and never silently drop earlier tokens.
-    assert non_pair_err(["--no-arity", "cpu"])
+    assert parse_error<cli.tests.NonPairArityCli>(["--no-arity", "cpu"])
         == "invalid value 'cpu' for '--no-arity <NO_ARITY>': expected two values"
-    assert non_pair_err(["--one-arity", "cpu"])
+    assert parse_error<cli.tests.NonPairArityCli>(["--one-arity", "cpu"])
         == "invalid value 'cpu' for '--one-arity <ONE_ARITY>': expected two values"
-    assert non_pair_err(["--three-arity", "cpu", "4", "mem"])
+    assert parse_error<cli.tests.NonPairArityCli>(["--three-arity", "cpu", "4", "mem"])
         == "invalid value 'cpu' for '--three-arity <THREE_ARITY> <THREE_ARITY> <THREE_ARITY>': expected two values"
-    assert non_pair_err(["--four-arity", "cpu", "4", "mem", "512"])
+    assert parse_error<cli.tests.NonPairArityCli>(["--four-arity", "cpu", "4", "mem", "512"])
         == "invalid value 'cpu' for '--four-arity <FOUR_ARITY> <FOUR_ARITY> <FOUR_ARITY> <FOUR_ARITY>': expected two values"
 }
 
@@ -1976,7 +1967,7 @@ priv fn aint(move key: str, value: i64) -> std.meta.AttrArg {
     std.meta.AttrArg { key, value: std.meta.AttrValue.Int { value } }
 }
 
-priv fn typed_pair_schema(move attrs: Vec<std.meta.AttrArg>, with_tuples_use: bool) -> std.meta.Schema {
+priv fn typed_pair_schema(move attrs: Vec<std.meta.AttrArg>) -> std.meta.Schema {
     let sc: std.meta.Schema = mk_cli_schema(
         std.meta.DefShape.Struct {
             linear: false,
@@ -1985,14 +1976,6 @@ priv fn typed_pair_schema(move attrs: Vec<std.meta.AttrArg>, with_tuples_use: bo
         [],
         false,
     )
-    if with_tuples_use {
-        let tup_id: u64 = sc.defs.len()
-        sc.defs.push(std.meta.DefInfo {
-            name: "cli.internal.tuples", has_origin: false, shape: std.meta.DefShape.Other,
-            path: "cli.internal.tuples", generic_path: "", type_args: [],
-        })
-        sc.uses.push(std.meta.Def { id: tup_id })
-    }
     let vec_def_id: u64 = sc.defs.len()
     sc.defs.push(std.meta.DefInfo {
         name: "Vec", has_origin: false, shape: std.meta.DefShape.Other,
@@ -2073,18 +2056,26 @@ test "derive_command refuses illegal ArgRole, arity, and RawOperand combinations
     assert refuse_reason(opt_col) == "color: `arity` > 1 cannot be used on a single-value field"
 
     // Repeated typed 2-tuple `Vec<(str, u64)>` with `arity: 2` derives cleanly and enforces multi-arity guards.
-    assert derives(typed_pair_schema([aint("arity", 2)], true))
-    assert refuse_reason(typed_pair_schema([aint("arity", 2)], false))
-        == ": missing declared helper: cli.internal.tuples"
-    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("default", "a")], true))
+    assert derives(typed_pair_schema([aint("arity", 2)]))
+    let missing_use: std.meta.Schema = typed_pair_schema([aint("arity", 2)])
+    let kept_uses: Vec<std.meta.Def> = []
+    for d in missing_use.uses {
+        if missing_use.defs[d.id].path != "cli.internal.typed_pairs" {
+            kept_uses.push(d)
+        }
+    }
+    missing_use.uses = kept_uses
+    assert refuse_reason(missing_use)
+        == ": missing declared helper: cli.internal.typed_pairs"
+    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("default", "a")]))
         == "limit: a multi-arity option takes no `default`"
-    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("env", "LIM")], true))
+    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("env", "LIM")]))
         == "limit: a multi-arity option takes no `env`"
-    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("delimiter", ",")], true))
+    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("delimiter", ",")]))
         == "limit: `delimiter` cannot be used on a multi-arity option"
-    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("default_missing", "x")], true))
+    assert refuse_reason(typed_pair_schema([aint("arity", 2), astr("default_missing", "x")]))
         == "limit: `default_missing` cannot be used on a multi-arity option"
-    assert refuse_reason(typed_pair_schema([aint("arity", 2), ab("positional", true)], true))
+    assert refuse_reason(typed_pair_schema([aint("arity", 2), ab("positional", true)]))
         == "limit: a positional argument takes no `arity`"
 
     // Non-positional `cli.RawOperand` is refused.
