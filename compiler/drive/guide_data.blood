@@ -93,7 +93,7 @@ priv const GUIDE_DOC_LANGUAGE: str = r##"# Blood Language
 Each `.blood` file belongs to one package. `namespace a.b` runs to the next `namespace` or the file's end. No imports: write `p.thing`, or a bare `@prelude` name (`Vec`, `Option`, `Result`, `Map`, `Eq`). `//` and `///` only; omit `;`. Dot paths, never `::`.
 
 ## Definitions & visibility
-`pub` exports an item or field. A `priv` item is for its file and, by its bare name, for other files of its namespace and package. A `priv fn T.f` is only for its file. Only its package can read a `priv` field, and only its namespace can write it or build, update or destructure its struct. With neither word, it's public for now.
+`pub` exports an item or field. A `priv` item is for its file and, by its bare name, for other files of its namespace and package. A `priv fn T.f` is only for its file. You can read a `priv` field only in its package, and write it or build, update or destructure its struct only in its namespace. With neither, it's public for now.
 ```blood
 namespace shop.cart
 pub struct Line { sku: str, qty: u64 = 1 }
@@ -278,7 +278,7 @@ Take `[u8]`, build in `std.bytes.Bytes`, return `Vec<u8>` (`b.into_vec()`: no co
 - `d[a..b]`, `xs[..2]`, `xs[1..]`. `Bytes`: `Bytes.view_range(from, to)`, `b.slice_mut(from, to)` (`0, b.len()` = all). `[u8]` has `std.bytes` dot-calls, e.g. `d.find_byte(0, d.len(), '\n')`.
 
 ## Ownership and copies
-One owner. 64-bit `buf<T>`: 24B `{ptr,len,cap}`; `str` 24B, up to 23B inline. Read params borrow; `.clone()` copies heap (inline/static is free); slices cannot outlive the lender. A value is freed after its last use, not at the end of its block, and an address that C holds isn't a use: `defer keep(v)`, with `fn keep<T>(_v: T) {}`, keeps `v` until the block ends.
+One owner. 64-bit `buf<T>`: 24B `{ptr,len,cap}`; `str` 24B, up to 23B inline. Read params borrow; `.clone()` copies heap (inline/static is free); slices cannot outlive the lender. A value is freed after its last use, not at the end of its block, and an address that C holds isn't a use: `defer keep(v)`, with `priv fn keep<T>(_v: T) {}`, keeps `v` until the block ends.
 - `d[a..b]`, `view_of()`: borrow. To write, `Vec`/`buf` have `view_of_mut()`, `Bytes` has `slice_mut(from, to)`.
 - `Bytes.from_vec(move v)` / `b.into_vec()`: transfer, zero copy.
 - `b.to_str()` / `to_str_range(a, b)`: validate UTF-8, owned `str`; fails `Malformed { at }`. `Bytes.into_str(move b)`: validates, transfers storage, no copy.
@@ -332,7 +332,7 @@ Package {
 
 Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such as `app` or `ui.app`. Each part between dots starts with a letter or `_`.
 
-- **Programs:** every public `fn main()` in your package is a program: `blood run app.tools.main`. `entry` is the default. If it's set, other `main`s can't `provide { std.Unsafe }`. A workspace member that others depend on must set it before its `main`s get host access.
+- **Programs:** every public `fn main()` in your package is a program: `blood run app.tools.main`. `entry` is the default. If it's set, other `main`s can't `provide { std.Unsafe }`. In a workspace, a member that others depend on may get no host access in its `main`s until you set its `entry`.
 - **Sources:** `.Blood` fetches at your compiler's `vX.Y.Z` tag. `.Path { path: "../shared" }` names a workspace folder relative to this package; without `source`, find the member by name. `.Git { url, tag | branch | rev, path? }` names a repository (`path` picks a subfolder). `package.lock` pins contents.
 - **Capabilities:** `caps` limits host access to what you list: any of `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`, or `[]` for none. Without `caps`, all of them are allowed. It limits what the package's own code may `provide`, what its `main`s may need and what you can grant to dependencies. Tests also get `test_caps`. For a workspace dependency, your `caps` and its `Dep.caps` must both cover what it declares and passes on (in `test_deps`, your `test_caps` count too).
 - **In your own workspace, set `caps` in every package you want to limit.** One without it may use any of them, even if your `caps` and its `Dep.caps` are `[]`. And `caps` doesn't limit what a caller passes in: a function with `needs { std.sys.Env }` can read the environment even if its package has `caps: []`.
@@ -541,7 +541,7 @@ priv const GUIDE_DOC_CONCURRENCY: str = r#"# Concurrency and Parallelism
 
 Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
 
-`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. There `std.tasks.sleep` is instant; `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, its forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `MemFs`, forks on `PoolTasks` and some `std` calls (`std.text.with_capacity`) can make a test native, which `--engine vm` refuses.
+`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers: `std.tasks.sleep` waits in virtual time, and `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `sleep` can block. Real services, `MemFs`, `PoolTasks` forks and some `std` calls (`std.text.with_capacity`) can make a test native; `--engine vm` refuses it.
 
 On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
 
@@ -790,7 +790,7 @@ priv const GUIDE_DOC_FFI: str = r#"# FFI, C ABI and WebAssembly
 
 `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact or trailing `*`). List Obj-C selectors/classes, `"_Block_copy"` for `@objc_block`, and `"@indirect"` (never matched by `*`). `std.os.Libc` alone: `Ffi {}`. External FFI deps (even indirect) need `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; list callbacks in `allow_callbacks`. With `allow_ffi`, `main` or tests can `provide` a direct dep's service without `ffi`.
 
-C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Native `ld_flags` are `-pthread`, `-Wl,-rpath,<dir>` and `-L<dir>` (no space; a path inside the package such as `vendor/lib`, or one under `/usr/lib`, `/usr/local/lib` or `/opt/homebrew/lib`). To load a shared library from a `lib` folder next to your program, use `r"-Wl,-rpath,$ORIGIN/lib"` on Linux and `"-Wl,-rpath,@loader_path/lib"` on macOS.
+C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Native `ld_flags` are `-pthread`, `-Wl,-rpath,<dir>`, `-L<dir>` (no space; a path inside the package such as `vendor/lib`, or one under `/usr/lib`, `/usr/local/lib` or `/opt/homebrew/lib`) and, in `windows`, `-Wl,/SUBSYSTEM:WINDOWS`. On macOS, `-Wl,-rpath,@loader_path/lib` finds a shared library in a `lib` folder next to your program. Linux's `$ORIGIN` is refused.
 
 ## Imports: `extern service`
 
@@ -798,7 +798,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `@ptr [T]`/`Option<[T]>`: flat `T *` (`None` -> `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` is `const S *`, `mut s: S` `S *`, `move s: S` `S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
-- A buffer is freed after its last use, even if C still holds its address. To keep it until the block ends, write `defer keep(v)`, where `fn keep<T>(_v: T) {}`.
+- A buffer is freed after its last use, even if C still holds its address. To keep it until the block ends, write `defer keep(v)`, where `priv fn keep<T>(_v: T) {}`.
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: negative result fails with errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
