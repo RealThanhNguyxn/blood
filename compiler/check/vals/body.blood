@@ -5,14 +5,69 @@ namespace blood.check;
 pub enum BodyKind { Lifted, Inline { stubs: Vec<blood.cfg.NonlocalStub>, rerun: bool } }
 
 /// An outer local moved inside a closure or inline block, with the copyability rule that permits
-/// it in a lifted or rerunning body (`PlainBits` for explicit moves and `move` call arguments;
-/// `ImplicitCopy` for implicit `Use.Value` sinks).
+/// it in a lifted or rerunning body (`PlainBits` for explicit moves and direct `move` call
+/// arguments; `Bits` for implicit `Use.Value` sinks and propagated demand).
 @derive(Copy)
-pub struct MovedCapture {
-    pub local: blood.LocalId
-    pub ty: blood.TyId
-    pub origin: u32
-    pub rule: CallTypeRule
+priv struct MovedCapture {
+    priv local: blood.LocalId
+    priv ty: blood.TyId
+    priv origin: u32
+    priv rule: CallTypeRule
+}
+
+/// Flat reverse-adjacency graph for `O(N + E)` backward ownership-demand propagation over a
+/// closure body's temps (`0..nt`) and frame-owned locals (`nt..nt + nl`).
+priv struct MoveDemandGraph {
+    priv nt: u64
+    priv want: Vec<bool>
+    priv stack: Vec<u32>
+    priv head: Vec<u32>
+    priv next: Vec<u32>
+    priv to: Vec<u32>
+}
+
+priv fn MoveDemandGraph.new(nt: u64, nl: u64) -> MoveDemandGraph {
+    let n = nt + nl
+    MoveDemandGraph {
+        nt,
+        want: Vec.filled(n, false),
+        stack: [],
+        head: Vec.filled(n, std.u32.MAX),
+        next: [],
+        to: [],
+    }
+}
+
+priv fn MoveDemandGraph.seed(mut dg: MoveDemandGraph, node: u64) {
+    if node < dg.want.len() && !dg.want[node] {
+        dg.want[node] = true
+        dg.stack.push(node.to_u32())
+    }
+}
+
+priv fn MoveDemandGraph.edge(mut dg: MoveDemandGraph, from: u64, dep: u64) {
+    if from < dg.head.len() && dep < dg.head.len() && from != dep {
+        let idx = dg.to.len().to_u32()
+        dg.to.push(dep.to_u32())
+        dg.next.push(dg.head[from])
+        dg.head[from] = idx
+    }
+}
+
+priv fn MoveDemandGraph.solve(mut dg: MoveDemandGraph) {
+    loop {
+        let cur = (dg.stack.pop() ?? break).to_u64()
+        let e = dg.head[cur]
+        while e != std.u32.MAX {
+            let ei = e.to_u64()
+            let dep = dg.to[ei].to_u64()
+            if !dg.want[dep] {
+                dg.want[dep] = true
+                dg.stack.push(dep.to_u32())
+            }
+            e = dg.next[ei]
+        }
+    }
 }
 
 /// A body being written. Body 0 is the definition's own; each closure, block literal or concurrent
@@ -265,66 +320,245 @@ pub fn v_end_body(env: Env, mut s: State, id: u32, n: u32, ret: blood.TyId, orig
 
 /// The outer locals `body`'s graph reaches, read from what it wrote: every place rooted at one is
 /// captured by view, and any write or `mut` use by `mut` (never `move`). Outer-local moves,
-/// including those forwarded from closed child bodies, are always collected so `v_close_bodies`
-/// can check them on a lifted or rerunning body or forward them to its parent.
-pub fn v_captures(b: CfgBuilder, body: OpenBody) -> (ClosureFrame, Vec<MovedCapture>) fails { blood.Unsupported } {
+/// including those forwarded from closed child bodies or reached through block-parameter joins,
+/// intervening local bindings, `Op.Bind`, `Term.Return`, `Term.Raise`, and `Term.Nonlocal`, are
+/// collected via backward demand propagation so `v_close_bodies` can check them on a lifted or
+/// rerunning body or forward them to its parent. `copy_tys` lists `TyId` indices already proven to
+/// satisfy `CallTypeRule.Bits` so projected reads of `@derive(Copy)` fields do not mark an
+/// enclosing non-copy local alias as moved.
+priv fn v_captures(b: CfgBuilder, body: OpenBody, copy_tys: Vec<u32> = []) -> (ClosureFrame, Vec<MovedCapture>) fails { blood.Unsupported } {
     let frame = ClosureFrame { boundary: body.boundary, params: body.params.clone(), outer: body.outer.clone() }
     if body.first_capture is .Some(fc) {
-        frame.use_local(blood.Ordinal.of(fc.to_u64()), blood.Binder.View)
+        frame.use_local(blood.Ordinal.of(fc.to_u64()), .View)
     }
-    let moved: Vec<MovedCapture> = []
-    for mv in body.child_moved {
-        if !frame.owns(mv.local) {
-            frame.moved.push((mv.local, mv.origin))
-            moved.push(mv)
-        }
-    }
-    let at: blood.Site = blood.Site.Expr { id: body.origin }
+    let at: blood.Site = .Expr { id: body.origin }
     for i in 0..b.g.ops.rows.len() {
         match b.g.ops.rows[i] {
-            blood.cfg.Op.Fill { dst, src } => {
-                let dst_outer = v_outer(b, frame, dst)
-                if dst_outer is .Some(l) { frame.use_local(l, blood.Binder.Mut) }
-                if dst_outer is .Some(_) || b.g.place_view(dst).steps.len() > 0 {
-                    v_note_value_move(b, mut frame, mut moved, src, CallTypeRule.ImplicitCopy, body.origin)
-                }
+            .Fill { dst, .. } => {
+                if v_outer(b, frame, dst) is .Some(l) { frame.use_local(l, .Mut) }
             }
             // Capture outer callables by view in every body kind so lifted frames carry
             // `{ code, env }` and spliced `capture_facts` retain the callable formal. Worker
             // crossing checks still hold callable captures to `CallbackShareable` (or `Shareable`),
             // and plain `fn` values reject non-empty captures when closed.
-            blood.cfg.Op.Call { callee, args, conventions, .. } => {
-                if callee is blood.Callee.Local { local } {
-                    let lid: blood.LocalId = blood.Ordinal.of(local.to_u64())
-                    if !frame.owns(lid) {
-                        if !v_callable_local(b, local) { fail blood.Unsupported { site: at, feature: blood.Feature.Closure } }
-                        frame.use_local(lid, blood.Binder.View)
-                    }
+            .Call { callee: .Local { local }, .. } => {
+                let lid: blood.LocalId = blood.Ordinal.of(local.to_u64())
+                if !frame.owns(lid) {
+                    if !v_callable_local(b, local) { fail blood.Unsupported { site: at, feature: .Closure } }
+                    frame.use_local(lid, .View)
                 }
+            }
+            .Intrinsic { row, args, .. } => {
+                let spec = blood.intrinsics.row_at(row)
                 for k in 0..args.len() {
-                    if k < conventions.len() && conventions[k] is blood.Binder.Move {
-                        v_note_arg_move(b, mut frame, mut moved, args[k], CallTypeRule.PlainBits, body.origin)
+                    if !blood.intrinsics.writes_elements_at(spec, k) { continue }
+                    let place: Option<blood.cfg.PlaceId> = match args[k] {
+                        .Site { site } => .Some(b.uses[blood.Ordinal.index(site)].place)
+                        .Temp { temp } => match v_read_place_in(b, temp) { .Some((p, _)) => .Some(p), .None => .None }
+                    }
+                    if place is .Some(p) && v_outer(b, frame, p) is .Some(l) { frame.use_local(l, .Mut) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for u in b.uses {
+        let .Some(l) = v_outer(b, frame, u.place) else { continue }
+        frame.use_local(l, if u.how is .Mut { .Mut } else { .View })
+    }
+    let moved = v_collect_moves(b, body, frame, copy_tys)
+    (frame, moved)
+}
+
+priv fn v_ty_needs_move(types: blood.Types, ty: blood.TyId, copy_tys: Vec<u32>) -> bool {
+    let idx = blood.Ordinal.index(ty)
+    idx < types.nodes.len() && v_ty_may_move(types, ty) && !copy_tys.contains(idx.to_u32())
+}
+
+priv fn v_push_move(b: CfgBuilder, mut moved: Vec<MovedCapture>, mut seen_sites: Vec<bool>, site: blood.cfg.UseId, local: blood.LocalId, rule: CallTypeRule, fallback: u32) {
+    let ui = blood.Ordinal.index(site)
+    if ui >= b.uses.len() || seen_sites[ui] { return }
+    let u = b.uses[ui]
+    if !v_value_may_move(b.g.types, b.g, u.place) { return }
+    seen_sites[ui] = true
+    let oi = blood.Ordinal.index(u.op)
+    let origin: u32 = if oi < b.g.spans.rows.len() { b.g.spans.rows[oi] ?? fallback } else { fallback }
+    moved.push(MovedCapture { local, ty: b.g.place_view(u.place).ty, origin, rule })
+}
+
+priv fn v_seed_place_root(b: CfgBuilder, frame: ClosureFrame, mut dg: MoveDemandGraph, place: blood.cfg.PlaceId, copy_tys: Vec<u32>) {
+    let pl = b.g.place_view(place)
+    if !v_ty_needs_move(b.g.types, pl.ty, copy_tys) { return }
+    match pl.root {
+        .Temp { temp } => dg.seed(blood.Ordinal.index(temp))
+        .Local { local } => if frame.owns(local) { dg.seed(dg.nt + blood.Ordinal.index(local)) }
+        .Arena { .. } => ()
+    }
+}
+
+priv fn v_seed_move_arg(
+    b: CfgBuilder,
+    frame: ClosureFrame,
+    mut dg: MoveDemandGraph,
+    mut moved: Vec<MovedCapture>,
+    mut seen_sites: Vec<bool>,
+    arg: blood.cfg.Arg,
+    direct_rule: CallTypeRule,
+    copy_tys: Vec<u32>,
+    fallback: u32,
+) {
+    match arg {
+        .Temp { temp } => {
+            if b.read_site(temp) is .Some(site) {
+                let u = b.uses[blood.Ordinal.index(site)]
+                if u.how is .Value && v_outer(b, frame, u.place) is .Some(l) {
+                    v_push_move(b, mut moved, mut seen_sites, site, l, direct_rule, fallback)
+                    return
+                }
+            }
+            if v_ty_needs_move(b.g.types, b.g.temp_ty(temp), copy_tys) {
+                dg.seed(blood.Ordinal.index(temp))
+            }
+        }
+        .Site { site } => {
+            let u = b.uses[blood.Ordinal.index(site)]
+            if !(u.how is .Value) { return }
+            if v_outer(b, frame, u.place) is .Some(l) {
+                v_push_move(b, mut moved, mut seen_sites, site, l, direct_rule, fallback)
+            } else {
+                v_seed_place_root(b, frame, mut dg, u.place, copy_tys)
+            }
+        }
+    }
+}
+
+priv fn v_collect_moves(b: CfgBuilder, body: OpenBody, frame: ClosureFrame, copy_tys: Vec<u32>) -> Vec<MovedCapture> {
+    let moved: Vec<MovedCapture> = []
+    if frame.captures.len() == 0 {
+        for mv in body.child_moved {
+            if !frame.owns(mv.local) { moved.push(mv) }
+        }
+        return moved
+    }
+    let nt = b.g.temps.rows.len()
+    let nl = b.g.locals.rows.len()
+    let dg = MoveDemandGraph.new(nt, nl)
+    let seen_sites = Vec.filled(b.uses.len(), false)
+    let fallback = body.origin
+    for mv in body.child_moved {
+        if !frame.owns(mv.local) {
+            moved.push(mv)
+        } else if v_ty_needs_move(b.g.types, mv.ty, copy_tys) {
+            dg.seed(nt + blood.Ordinal.index(mv.local))
+        }
+    }
+    for ui in 0..b.uses.len() {
+        let u = b.uses[ui]
+        let site: blood.cfg.UseId = blood.Ordinal.of(ui)
+        match u.how {
+            .Move => {
+                if v_outer(b, frame, u.place) is .Some(l) {
+                    v_push_move(b, mut moved, mut seen_sites, site, l, .PlainBits, fallback)
+                } else {
+                    v_seed_place_root(b, frame, mut dg, u.place, copy_tys)
+                }
+            }
+            .Mut => {
+                if b.g.place_view(u.place).root is .Local { local } && frame.owns(local) {
+                    let li = blood.Ordinal.index(local)
+                    if li < nl && v_ty_needs_move(b.g.types, b.g.locals.rows[li].ty, copy_tys) {
+                        dg.seed(nt + li)
                     }
                 }
             }
-            blood.cfg.Op.Make { parts, .. } => {
-                for part in parts {
-                    v_note_value_move(b, mut frame, mut moved, part, CallTypeRule.ImplicitCopy, body.origin)
+            _ => ()
+        }
+    }
+    for i in 0..b.g.ops.rows.len() {
+        match b.g.ops.rows[i] {
+            .Fill { dst, src } => {
+                let pl = b.g.place_view(dst)
+                let si = blood.Ordinal.index(src)
+                let src_moves = v_ty_needs_move(b.g.types, b.g.temp_ty(src), copy_tys)
+                if pl.steps.len() > 0 {
+                    if src_moves { dg.seed(si) }
+                    if pl.root is .Local { local } && frame.owns(local) {
+                        let li = blood.Ordinal.index(local)
+                        if li < nl && v_ty_needs_move(b.g.types, b.g.locals.rows[li].ty, copy_tys) {
+                            dg.seed(nt + li)
+                        }
+                    }
+                } else {
+                    match pl.root {
+                        .Local { local } => {
+                            if !frame.owns(local) {
+                                if src_moves { dg.seed(si) }
+                            } else if src_moves {
+                                dg.edge(nt + blood.Ordinal.index(local), si)
+                            }
+                        }
+                        .Temp { temp } => if src_moves { dg.edge(blood.Ordinal.index(temp), si) }
+                        .Arena { .. } => if src_moves { dg.seed(si) }
+                    }
                 }
             }
-            blood.cfg.Op.Intrinsic { row, args, .. } => {
+            .Read { dst, site } => {
+                let u = b.uses[blood.Ordinal.index(site)]
+                if !(u.how is .Value | .Move) { continue }
+                let pl = b.g.place_view(u.place)
+                if !v_ty_needs_move(b.g.types, pl.ty, copy_tys) { continue }
+                let di = blood.Ordinal.index(dst)
+                match pl.root {
+                    .Temp { temp } => dg.edge(di, blood.Ordinal.index(temp))
+                    .Local { local } => if frame.owns(local) { dg.edge(di, nt + blood.Ordinal.index(local)) }
+                    .Arena { .. } => ()
+                }
+            }
+            .Bind { local, site } => {
+                if !frame.owns(local) { continue }
+                let u = b.uses[blood.Ordinal.index(site)]
+                let pl = b.g.place_view(u.place)
+                if !v_ty_needs_move(b.g.types, pl.ty, copy_tys) { continue }
+                let di = nt + blood.Ordinal.index(local)
+                match pl.root {
+                    // Pattern binds on a scrutinee temp record `Use.View` yet move when the temp is owned.
+                    .Temp { temp } => dg.edge(di, blood.Ordinal.index(temp))
+                    .Local { local: sl } => if frame.owns(sl) && u.how is .Value | .Move { dg.edge(di, nt + blood.Ordinal.index(sl)) }
+                    .Arena { .. } => ()
+                }
+            }
+            .Call { args, conventions, .. } => {
+                for k in 0..args.len() {
+                    if k < conventions.len() && conventions[k] is .Move {
+                        v_seed_move_arg(b, frame, mut dg, mut moved, mut seen_sites, args[k], .PlainBits, copy_tys, fallback)
+                    }
+                }
+            }
+            .Make { parts, .. } => {
+                for part in parts {
+                    if v_ty_needs_move(b.g.types, b.g.temp_ty(part), copy_tys) {
+                        dg.seed(blood.Ordinal.index(part))
+                    }
+                }
+            }
+            .Intrinsic { row, args, .. } => {
                 let spec = blood.intrinsics.row_at(row)
                 let alen = args.len()
                 for k in 0..alen {
                     if blood.intrinsics.writes_elements_at(spec, k) {
                         let place: Option<blood.cfg.PlaceId> = match args[k] {
-                            blood.cfg.Arg.Site { site } => .Some(b.uses[blood.Ordinal.index(site)].place)
-                            blood.cfg.Arg.Temp { temp } => match v_read_place_in(b, temp) { .Some((p, _)) => .Some(p), .None => .None }
+                            .Site { site } => .Some(b.uses[blood.Ordinal.index(site)].place)
+                            .Temp { temp } => match v_read_place_in(b, temp) { .Some((p, _)) => .Some(p), .None => .None }
                         }
-                        if place is .Some(p) && v_outer(b, frame, p) is .Some(l) { frame.use_local(l, blood.Binder.Mut) }
+                        if place is .Some(p) && b.g.place_view(p).root is .Local { local } && frame.owns(local) {
+                            let li = blood.Ordinal.index(local)
+                            if li < nl && v_ty_needs_move(b.g.types, b.g.locals.rows[li].ty, copy_tys) {
+                                dg.seed(nt + li)
+                            }
+                        }
                     }
-                    if blood.intrinsics.binder_at(row, alen, k) is blood.Binder.Move {
-                        v_note_arg_move(b, mut frame, mut moved, args[k], CallTypeRule.ImplicitCopy, body.origin)
+                    if blood.intrinsics.binder_at(row, alen, k) is .Move {
+                        v_seed_move_arg(b, frame, mut dg, mut moved, mut seen_sites, args[k], .Bits, copy_tys, fallback)
                     }
                 }
             }
@@ -332,49 +566,85 @@ pub fn v_captures(b: CfgBuilder, body: OpenBody) -> (ClosureFrame, Vec<MovedCapt
         }
     }
     for blk in b.blocks {
-        if blk.term is blood.cfg.Term.Return { value } {
-            v_note_value_move(b, mut frame, mut moved, value, CallTypeRule.ImplicitCopy, body.origin)
-        }
-    }
-    for u in b.uses {
-        let .Some(l) = v_outer(b, frame, u.place) else { continue }
-        match u.how {
-            blood.cfg.Use.Mut => frame.use_local(l, blood.Binder.Mut)
-            blood.cfg.Use.Move => {
-                frame.use_local(l, blood.Binder.View)
-                v_push_move(b, mut frame, mut moved, l, u, CallTypeRule.PlainBits, body.origin)
+        match blk.term {
+            .Return { value } | .Raise { value, .. } | .Nonlocal { value: .Some(value), .. } => {
+                if v_ty_needs_move(b.g.types, b.g.temp_ty(value), copy_tys) {
+                    dg.seed(blood.Ordinal.index(value))
+                }
             }
-            _ => frame.use_local(l, blood.Binder.View)
+            _ => ()
+        }
+        for ea in blk.edge_args {
+            let .Some(to_id) = pat_view_edge_target(blk.term, ea.edge.to_u64()) else { continue }
+            let ti = blood.Ordinal.index(to_id)
+            if ti >= b.blocks.len() { continue }
+            let params = b.blocks[ti].params
+            for j in 0..ea.args.len() {
+                if j < params.len() && v_ty_needs_move(b.g.types, b.g.temp_ty(ea.args[j]), copy_tys) {
+                    dg.edge(blood.Ordinal.index(params[j].temp), blood.Ordinal.index(ea.args[j]))
+                }
+            }
         }
     }
-    (frame, moved)
-}
-
-priv fn v_push_move(b: CfgBuilder, mut frame: ClosureFrame, mut moved: Vec<MovedCapture>, local: blood.LocalId, u: blood.cfg.UseSite, rule: CallTypeRule, fallback: u32) {
-    if !v_value_may_move(b.g.types, b.g, u.place) { return }
-    let oi = blood.Ordinal.index(u.op)
-    let origin: u32 = if oi < b.g.spans.rows.len() { b.g.spans.rows[oi] ?? fallback } else { fallback }
-    frame.moved.push((local, origin))
-    moved.push(MovedCapture { local, ty: b.g.place_view(u.place).ty, origin, rule })
-}
-
-priv fn v_note_site_move(b: CfgBuilder, mut frame: ClosureFrame, mut moved: Vec<MovedCapture>, site: blood.cfg.UseId, rule: CallTypeRule, fallback: u32) {
-    let u = b.uses[blood.Ordinal.index(site)]
-    if !(u.how is blood.cfg.Use.Value) { return }
-    let .Some(l) = v_outer(b, frame, u.place) else { return }
-    v_push_move(b, mut frame, mut moved, l, u, rule, fallback)
-}
-
-priv fn v_note_value_move(b: CfgBuilder, mut frame: ClosureFrame, mut moved: Vec<MovedCapture>, temp: blood.cfg.TempId, rule: CallTypeRule, fallback: u32) {
-    let .Some(site) = b.read_site(temp) else { return }
-    v_note_site_move(b, mut frame, mut moved, site, rule, fallback)
-}
-
-priv fn v_note_arg_move(b: CfgBuilder, mut frame: ClosureFrame, mut moved: Vec<MovedCapture>, arg: blood.cfg.Arg, rule: CallTypeRule, fallback: u32) {
-    match arg {
-        blood.cfg.Arg.Temp { temp } => v_note_value_move(b, mut frame, mut moved, temp, rule, fallback)
-        blood.cfg.Arg.Site { site } => v_note_site_move(b, mut frame, mut moved, site, rule, fallback)
+    if dg.stack.len() == 0 { return moved }
+    dg.solve()
+    for i in 0..b.g.ops.rows.len() {
+        match b.g.ops.rows[i] {
+            .Read { dst, site } => {
+                let di = blood.Ordinal.index(dst)
+                if di < nt && dg.want[di] {
+                    let u = b.uses[blood.Ordinal.index(site)]
+                    if u.how is .Value && v_outer(b, frame, u.place) is .Some(l) {
+                        v_push_move(b, mut moved, mut seen_sites, site, l, .Bits, fallback)
+                    }
+                }
+            }
+            .Bind { local, site } => {
+                let li = blood.Ordinal.index(local)
+                if frame.owns(local) && li < nl && dg.want[nt + li] {
+                    let u = b.uses[blood.Ordinal.index(site)]
+                    if u.how is .Value && v_outer(b, frame, u.place) is .Some(l) {
+                        v_push_move(b, mut moved, mut seen_sites, site, l, .Bits, fallback)
+                    }
+                }
+            }
+            _ => ()
+        }
     }
+    moved
+}
+
+/// `TyId` indices of projected use places and forwarded child moves that satisfy
+/// `CallTypeRule.Bits`, so reading a `@derive(Copy)` field off a local alias of an outer non-copy
+/// value does not propagate move demand back to the outer value.
+priv fn v_projected_copy_tys(env: Env, mut s: State, bi_id: u64) -> Vec<u32> {
+    let cands: Vec<blood.TyId> = []
+    for u in s.b.uses {
+        let pl = s.b.g.place_view(u.place)
+        if pl.steps.len() > 0 && v_ty_may_move(s.b.g.types, pl.ty) && !cands.contains(pl.ty) {
+            cands.push(pl.ty)
+        }
+    }
+    for mv in s.bodies[bi_id].child_moved {
+        if v_ty_may_move(s.b.g.types, mv.ty) && !cands.contains(mv.ty) {
+            cands.push(mv.ty)
+        }
+    }
+    if cands.len() == 0 { return [] }
+    let at: blood.Site = .Expr { id: s.bodies[bi_id].origin }
+    let out: Vec<u32> = []
+    let cut = ty_cut(s)
+    for raw_ty in cands {
+        let is_copy = try {
+            let ty = elab_try_zonk(mut s, raw_ty)? ?? raw_ty
+            call_type_ok(env, mut s, ty, .Bits, at)?
+        } catch {
+            blood.Unsupported { .. } => false
+        }
+        if is_copy { out.push(blood.Ordinal.index(raw_ty).to_u32()) }
+    }
+    ty_cut_back(mut s, cut)
+    out
 }
 
 /// Whether local `local` holds a callable (a closure or a `fn` value).
@@ -402,15 +672,16 @@ pub fn v_close_bodies(env: Env, mut s: State) fails { blood.Rejected, blood.Unsu
         let id = (s.bodies.len() - 1).to_u32()
         v_switch(mut s, id)?
         let bi_id = id.to_u64()
-        let (frame, moved): (ClosureFrame, Vec<MovedCapture>) = v_captures(s.b, s.bodies[bi_id])?
         let origin = s.bodies[bi_id].origin
         let plain = s.bodies[bi_id].plain
         let snapshot_bits = s.bodies[bi_id].snapshot_bits
         let conc_arm = s.bodies[bi_id].conc_arm
-        let is_lifted = s.bodies[bi_id].kind is BodyKind.Lifted
-        let rerun = s.bodies[bi_id].kind is BodyKind.Inline { rerun: true, .. }
+        let is_lifted = s.bodies[bi_id].kind is .Lifted
+        let rerun = s.bodies[bi_id].kind is .Inline { rerun: true, .. }
         let escapes = is_lifted || rerun
         let parent = s.bodies[bi_id].parent
+        let copy_tys: Vec<u32> = if escapes || parent != 0 { v_projected_copy_tys(env, mut s, bi_id) } else { [] }
+        let (frame, moved): (ClosureFrame, Vec<MovedCapture>) = v_captures(s.b, s.bodies[bi_id], copy_tys)?
         let at: blood.Site = blood.Site.Expr { id: origin }
         if plain && frame.captures.len() != 0 { fail gap(at, blood.Feature.Closure) }
         if s.bodies[bi_id].isolated_boundary is Option.Some(iso_b) {
@@ -519,10 +790,10 @@ priv fn v_check_moves(env: Env, mut s: State, rerun: bool, snapshot_bits: bool, 
         let ty = elab_try_zonk(mut s, mv.ty)? ?? mv.ty
         if !call_type_ok(env, mut s, ty, mv.rule, blood.Site.Expr { id: body_origin })? {
             ty_cut_back(mut s, cut)
-            if rerun { fail reject(blood.Site.Expr { id: mv.origin }, blood.Code.LoopMoveCapture, [blood.DiagArg.Word { text: "cannot move an outer local inside a loop block; borrow it or copy it" }]) }
+            if rerun { fail reject(.Expr { id: mv.origin }, .LoopMoveCapture, [.Word { text: "cannot move an outer local inside a loop block; borrow it or copy it" }]) }
             if snapshot_bits || conc_arm {
                 let (job, inside) = if conc_arm { ("a concurrent arm", "the arm") } else { ("a `fork` job", "`fork { ... }`") }
-                fail reject(blood.Site.Expr { id: mv.origin }, blood.Code.WorkerViolation, [blood.DiagArg.Word { text: "cannot move a non-copy or linear outer local into $job: borrow it if `Shareable`, or transfer it via a `Channel`, or for `Shared<T>` call `x.share()` inside $inside" }])
+                fail reject(.Expr { id: mv.origin }, .WorkerViolation, [.Word { text: "cannot move a non-copy or linear outer local into $job: borrow it if `Shareable`, or transfer it via a `Channel`, or for `Shared<T>` call `x.share()` inside $inside" }])
             }
             fail gap(blood.Site.Expr { id: body_origin }, blood.Feature.Closure)
         }

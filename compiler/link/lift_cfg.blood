@@ -109,28 +109,31 @@ priv fn lift_admit_facts(body: blood.cfg.Cfg, mut map: Map<blood.LocalId, blood.
 /// Any unmapped synthetic `publish` slot stays untouched for `lift_ensure_bool_in_graph`.
 priv fn lift_fact_locals(mut body: blood.cfg.Cfg, src_locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>, map: Map<blood.LocalId, blood.LocalId>) fails { blood.Unsupported } {
     let pad: Option<blood.TyId> = .None
-    for i in 0..map.keys.len() {
-        let src_idx = blood.Ordinal.index(map.keys[i])
-        let dst = map.values[i]
+    let keys = map.keys_view()
+    let values = map.values_view()
+    for i in 0..keys.len() {
+        let src_idx = blood.Ordinal.index(keys[i])
+        let dst = values[i]
         let dst_idx = blood.Ordinal.index(dst)
-        if dst_idx >= body.locals.rows.len() { fail link_stop(LinkStop.BadCallback) }
+        if dst_idx >= body.locals.rows.len() { fail link_stop(.BadCallback) }
         if src_idx < src_locals.rows.len() {
             let src_ty = src_locals.rows[src_idx].ty
             if body.locals.rows[dst_idx].ty != src_ty {
                 let loc = blood.at(body.locals, dst)
                 loc.ty = src_ty
-                blood.put(mut body.locals, dst, move loc) ?? fail link_stop(LinkStop.BadCallback)
+                blood.put(mut body.locals, dst, move loc) ?? fail link_stop(.BadCallback)
             }
         } else {
             let pad_ty = match pad {
                 .Some(ty) => ty
                 .None => {
-                    let ty = blood.cfg.ensure_unit_ty(mut body.types)
+                    let ix = blood.TypeInterner.new()
+                    let ty = ix.intern(mut body.types, .Unit)
                     pad = .Some(ty)
                     ty
                 }
             }
-            blood.put(mut body.locals, dst, blood.cfg.CfgLocal { ty: pad_ty, binder: blood.Binder.View, role: blood.LocalRole.User }) ?? fail link_stop(LinkStop.BadCallback)
+            blood.put(mut body.locals, dst, blood.cfg.CfgLocal { ty: pad_ty, binder: .View, role: .User }) ?? fail link_stop(.BadCallback)
         }
     }
 }

@@ -1104,6 +1104,8 @@ test "nested capturing lifted closures preserve inline-block, crossing, and esca
     assert ct_check_task_move_diag("namespace t; fn f(move s: str) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let taken = move s; let _ = use_str(taken); \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
     assert ct_check_task_move_diag("namespace t; fn f(move e: t.MyErr) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let _ = move e; \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
     assert ct_check_task_move_diag("namespace t; fn f(move s: str) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { s } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
+    assert ct_check_task_move_diag("namespace t; fn f(move s: str) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let y = s; y } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
+    assert ct_check_task_move_diag("namespace t; fn f(move e: t.HeapErr) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { fail e } }; let _ = std.tasks.Task.join(move tk); 0u64 } }", "a `fork` job")?
     assert ct_crossing_status("$f { scope { let o = fork { scope { let i = fork { x }; std.tasks.Task.join_ok(move i) } }; std.tasks.Task.join_ok(move o) } }") == "capture_not_portable"
     assert ct_crossing_status("$f { race { race { x, 1u64 }, 2u64 } }") == "ok"
     assert ct_crossing_status("$f { let n: u64 = 0; parallel(|y: u64| -> u64 { parallel(|z: u64| -> u64 { n = y + z; n }) }) }") == "capture_not_portable"

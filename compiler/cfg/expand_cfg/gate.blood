@@ -317,7 +317,7 @@ priv fn x_body_mutates(x: XOut, body: Cfg, target: blood.LocalId, mode: XMutQuer
                 } else if x.closures.rows[ci].captures.contains(target) {
                     let inner = x.closures.rows[ci]
                     match mode {
-                        XMutQuery.Direct | XMutQuery.CaptureNeedsMut => {
+                        .Direct | .CaptureNeedsMut => {
                             if x_closure_captures_mut(inner, target) || x_body_mutates(x, inner.body, target, mode, depth + 1) {
                                 return true
                             }
@@ -542,14 +542,13 @@ priv fn x_collect_callee_locals(x: XOut, body: Cfg, outer_caps: Vec<blood.LocalI
 }
 
 /// Outer locals `cl` reaches when spliced into a separate callee closure body: its recorded
-/// captures (upgraded to `Binder.Mut` when `cl` writes them in place, in case a synthetic graph
-/// records a write under `Binder.View`) plus any outer `Callee.Local` invoked inside `cl`.
+/// captures with their recorded `capture_modes` (every closure body kind records `Binder.Mut` for
+/// in-place writes in `v_captures`) plus any outer `Callee.Local` invoked inside `cl`.
 /// Returns `true` if nested-closure traversal hit the depth cap (16) and truncated.
 priv fn x_block_outer_captures(x: XOut, cl: CfgClosure, mut out: Vec<(blood.LocalId, blood.Binder)>) -> bool {
     for k in 0..cl.captures.len() {
         let cap = cl.captures[k]
-        let recorded_mut = k < cl.capture_modes.len() && cl.capture_modes[k] is blood.Binder.Mut
-        let mode = if recorded_mut || x_capture_needs_mut(x, cl.body, cap, 0) { blood.Binder.Mut } else { blood.Binder.View }
+        let mode: blood.Binder = if k < cl.capture_modes.len() && cl.capture_modes[k] is .Mut { .Mut } else { .View }
         x_add_extra_cap(mut out, cap, mode)
     }
     x_collect_callee_locals(x, cl.body, cl.captures, cl.params, mut out, 0)

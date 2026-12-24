@@ -365,16 +365,6 @@ pub fn Cfg.settle_traps(mut g: Cfg) {
 /// The temp op `op` writes, if any.
 pub fn op_defines(op: Op) -> Option<TempId> { op.defined_temp() }
 
-/// Return an existing `TyNode.Unit` in `types`, or append one without shifting existing `TyId`s.
-pub fn ensure_unit_ty(mut types: blood.Types) -> blood.TyId {
-    for i in 0..types.nodes.len() {
-        if types.nodes[i] is blood.TyNode.Unit { return blood.Ordinal.of(i) }
-    }
-    let id: blood.TyId = blood.Ordinal.of(types.nodes.len())
-    types.nodes.push(blood.TyNode.Unit)
-    id
-}
-
 /// Overwrite an existing row in `c`, trapping via bounds indexing if `id` is out of range.
 pub fn cfg_set_row<I: blood.Ordinal, V>(mut c: blood.Column<I, V>, id: I, move x: V) {
     let rows = blood.Column.take_rows(mut c)
