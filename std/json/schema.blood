@@ -1,0 +1,331 @@
+/// Emission-only JSON Schema (Draft 2020-12 subset, without a `$schema` key) for types that
+/// serialize with [[std.Json]].
+///
+/// `@derive(std.JsonSchema)` shares `@std.Json(..)` attributes via `attr_owner: std.Json` so wire
+/// names, defaults, tagging, `flatten`, `transparent`, `raw`, and `deny_unknown_fields` cannot
+/// drift from `@derive(std.Json)`.
+///
+/// Known limitations of `@derive(std.JsonSchema)`:
+/// - Recursive types (direct or mutual reachability back to the deriving type) are refused; write
+///   a manual `impl std.JsonSchema` using `$defs` and `$ref`.
+/// - `alias` combined with `deny_unknown_fields` is refused because `additionalProperties: false`
+///   would reject the alias on validation.
+/// - Direct refined fields emit their base type's schema without parsing the refinement predicate.
+/// - Transitively referencing a type that uses `@std.Json` operation overrides (`to_json:`,
+///   `from_json:`, `from_json_at:`, or `absent:`) currently fails schema sealing with an unknown
+///   attribute key, even when that inner type provides a manual `impl std.JsonSchema`.
+namespace std
+
+/// A type that emits its JSON Schema as an owned [[std.json.Value]] (Draft 2020-12 subset, no
+/// `$schema` key).
+@deriver(
+    std.meta.derive_json_schema,
+    attr_owner: std.Json,
+    uses: [
+        std.json.Value,
+        std.json.Number,
+        std.json.Value.parse,
+        std.json.internal.schema_empty,
+        std.json.internal.schema_set,
+        std.json.internal.schema_object,
+        std.json.internal.schema_string_enum,
+        std.json.internal.schema_one_of,
+    ],
+)
+pub trait std.JsonSchema {
+    fn json_schema() -> std.json.Value
+}
+
+/// Returns an empty JSON Schema object `{}` (accepts any JSON value).
+/// Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
+pub fn std.json.internal.schema_empty() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+/// Sets `key` to `value` on an object schema, replacing an existing entry in place to preserve
+/// deterministic member order. Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
+pub fn std.json.internal.schema_set(
+    move schema: std.json.Value,
+    move key: str,
+    move value: std.json.Value,
+) -> std.json.Value {
+    match move schema {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key {
+                    values.set(i, move value)
+                    return .Object { keys, values }
+                }
+            }
+            keys.push(move key)
+            values.push(move value)
+            .Object { keys, values }
+        },
+        other => other,
+    }
+}
+
+/// Builds `{"type": "object", "properties": {...}}`, appending `"required"` when non-empty.
+/// Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
+pub fn std.json.internal.schema_object(
+    move prop_keys: Vec<str>,
+    move prop_values: Vec<std.json.Value>,
+    move required: Vec<str>,
+) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("type")
+    values.push(.Str { value: "object" })
+    keys.push("properties")
+    values.push(.Object { keys: prop_keys.items, values: prop_values.items })
+    if required.len() > 0 {
+        let req_items = std.buf.new<std.json.Value>()
+        for name in move required {
+            req_items.push(.Str { value: name })
+        }
+        keys.push("required")
+        values.push(.List { items: req_items })
+    }
+    .Object { keys, values }
+}
+
+/// Builds `{"type": "string", "enum": [...]}` for a unit-only enum.
+/// Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
+pub fn std.json.internal.schema_string_enum(move names: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for name in move names {
+        items.push(.Str { value: name })
+    }
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("type")
+    values.push(.Str { value: "string" })
+    keys.push("enum")
+    values.push(.List { items })
+    .Object { keys, values }
+}
+
+/// Builds `{"oneOf": [...]}` for a tagged or mixed enum.
+/// Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
+pub fn std.json.internal.schema_one_of(move branches: Vec<std.json.Value>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("oneOf")
+    values.push(.List { items: branches.items })
+    .Object { keys, values }
+}
+
+priv fn schema_typed(move kind: str) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("type")
+    values.push(.Str { value: kind })
+    .Object { keys, values }
+}
+
+priv fn schema_int_range(min: i64, max: i64) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("type")
+    values.push(.Str { value: "integer" })
+    keys.push("minimum")
+    values.push(std.json.Value.from_i64(min))
+    keys.push("maximum")
+    values.push(std.json.Value.from_i64(max))
+    .Object { keys, values }
+}
+
+priv fn schema_is_null_type_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 || keys.get(0) != "type" {
+                return false
+            }
+            match values.get(0) {
+                .Str { value } => value == "null",
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn schema_list_has_null_str(items: buf<std.json.Value>) -> bool {
+    for i in 0..items.len() {
+        if items.get(i) is .Str { value } && value == "null" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn schema_list_has_null_branch(items: buf<std.json.Value>) -> bool {
+    for i in 0..items.len() {
+        if schema_is_null_type_object(items.get(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn schema_is_combinator_key(key: str) -> bool {
+    key == "enum"
+        || key == "const"
+        || key == "anyOf"
+        || key == "oneOf"
+        || key == "allOf"
+        || key == "not"
+        || key == "$$ref"
+}
+
+priv fn schema_wrap_any_of_null(move schema: std.json.Value) -> std.json.Value {
+    let branches = std.buf.new<std.json.Value>()
+    branches.push(move schema)
+    branches.push(schema_typed("null"))
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("anyOf")
+    values.push(.List { items: branches })
+    .Object { keys, values }
+}
+
+/// Widens `schema` to also accept JSON `null` under Draft 2020-12 semantics, idempotently.
+///
+/// Simple single-type object schemas without `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `not`, or
+/// `$ref` become `"type": [t, "null"]`; schemas with those keywords wrap in
+/// `{"anyOf": [schema, {"type": "null"}]}` because `enum` or `const` would otherwise still reject
+/// `null`.
+priv fn schema_nullable(move schema: std.json.Value) -> std.json.Value {
+    match move schema {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if n == 0 {
+                return .Object { keys, values }
+            }
+            let has_combinator = false
+            let has_other_restrictor = false
+            let any_of_allows_null = false
+            let type_idx: Option<u64> = .None
+            for i in 0..n {
+                let k = keys.get(i)
+                if k == "type" {
+                    type_idx = .Some(i)
+                } else if k == "anyOf" {
+                    has_combinator = true
+                    if values.get(i) is .List { items } && schema_list_has_null_branch(items) {
+                        any_of_allows_null = true
+                    }
+                } else if schema_is_combinator_key(k) {
+                    has_combinator = true
+                    has_other_restrictor = true
+                }
+            }
+            if any_of_allows_null && !has_other_restrictor && type_idx is .None {
+                return .Object { keys, values }
+            }
+            if !has_combinator && type_idx is .Some(idx) {
+                match values.get(idx) {
+                    .Str { value } => {
+                        if value == "null" {
+                            return .Object { keys, values }
+                        }
+                        let pair = std.buf.new<std.json.Value>()
+                        pair.push(.Str { value: value.clone() })
+                        pair.push(.Str { value: "null" })
+                        values.set(idx, .List { items: pair })
+                        return .Object { keys, values }
+                    },
+                    .List { items } => {
+                        if schema_list_has_null_str(items) {
+                            return .Object { keys, values }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            schema_wrap_any_of_null(.Object { keys, values })
+        },
+        other => schema_wrap_any_of_null(move other),
+    }
+}
+
+impl std.JsonSchema for bool {
+    fn json_schema() -> std.json.Value { schema_typed("boolean") }
+}
+
+impl std.JsonSchema for str {
+    fn json_schema() -> std.json.Value { schema_typed("string") }
+}
+
+impl std.JsonSchema for f32 {
+    fn json_schema() -> std.json.Value { schema_typed("number") }
+}
+
+impl std.JsonSchema for f64 {
+    fn json_schema() -> std.json.Value { schema_typed("number") }
+}
+
+impl std.JsonSchema for u8 {
+    fn json_schema() -> std.json.Value { schema_int_range(0, 255) }
+}
+
+impl std.JsonSchema for u16 {
+    fn json_schema() -> std.json.Value { schema_int_range(0, 65535) }
+}
+
+impl std.JsonSchema for u32 {
+    fn json_schema() -> std.json.Value { schema_int_range(0, 4294967295) }
+}
+
+/// Omits `maximum` because `u64` exceeds IEEE-754's exact 53-bit integer range.
+impl std.JsonSchema for u64 {
+    fn json_schema() -> std.json.Value {
+        std.json.internal.schema_set(schema_typed("integer"), "minimum", std.json.Value.from_u64(0))
+    }
+}
+
+impl std.JsonSchema for i8 {
+    fn json_schema() -> std.json.Value { schema_int_range(-128, 127) }
+}
+
+impl std.JsonSchema for i16 {
+    fn json_schema() -> std.json.Value { schema_int_range(-32768, 32767) }
+}
+
+impl std.JsonSchema for i32 {
+    fn json_schema() -> std.json.Value { schema_int_range(-2147483648, 2147483647) }
+}
+
+/// Omits `minimum` and `maximum` because `i64` exceeds IEEE-754's exact 53-bit integer range.
+impl std.JsonSchema for i64 {
+    fn json_schema() -> std.json.Value { schema_typed("integer") }
+}
+
+impl std.JsonSchema for std.json.Number {
+    fn json_schema() -> std.json.Value { schema_typed("number") }
+}
+
+impl std.JsonSchema for std.json.Value {
+    fn json_schema() -> std.json.Value { std.json.internal.schema_empty() }
+}
+
+impl<T: std.JsonSchema> std.JsonSchema for Vec<T> {
+    fn json_schema() -> std.json.Value {
+        std.json.internal.schema_set(schema_typed("array"), "items", T.json_schema())
+    }
+}
+
+impl<T: std.JsonSchema> std.JsonSchema for std.Map<str, T> {
+    fn json_schema() -> std.json.Value {
+        std.json.internal.schema_set(schema_typed("object"), "additionalProperties", T.json_schema())
+    }
+}
+
+impl<T: std.JsonSchema> std.JsonSchema for Option<T> {
+    fn json_schema() -> std.json.Value { schema_nullable(T.json_schema()) }
+}
+
+impl<T: std.JsonSchema> std.JsonSchema for std.FieldPatch<T> {
+    fn json_schema() -> std.json.Value { schema_nullable(T.json_schema()) }
+}

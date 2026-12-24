@@ -1,8 +1,9 @@
 /// `omit_empty`, encode/absent body generators, and transparent-wrapper lowering.
 namespace std;
 
-/// Whether a field marked `omit_empty` holds something: `Some` for an `Option`, items for a
-/// `Vec`, a non-empty `str`, or an entry for a `std.Map<str, T>`. Any other field type refuses
+/// Whether a field marked `omit_empty` holds something: `Some` for an `Option`, `Clear` or `Set`
+/// for a `FieldPatch`, items for a `Vec`, a non-empty `str`, or an entry for a `std.Map<str, T>`.
+/// Any other field type refuses
 /// naming what to write instead. Every question is asked of `b`'s arena, so a member of a
 /// generic flattened into another record answers for the type it is instantiated at.
 priv fn json_not_empty(
@@ -15,6 +16,13 @@ priv fn json_not_empty(
         Option.Some { value: JsonEmptyKind.Option } => {
             if json_b_ty_node(b, f.ty) is std.meta.TyNode.Named { def, args: _ } {
                 quote { !($v is $def.None) }
+            } else {
+                fail std.meta.Refused { field: f.name.clone(), reason: json_bad_empty_in(s, b, f) }
+            }
+        },
+        .Some(.FieldPatch) => {
+            if json_b_ty_node(b, f.ty) is .Named { def, .. } {
+                quote { !($v is $def.Unchanged) }
             } else {
                 fail std.meta.Refused { field: f.name.clone(), reason: json_bad_empty_in(s, b, f) }
             }

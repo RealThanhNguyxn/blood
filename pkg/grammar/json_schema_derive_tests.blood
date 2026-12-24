@@ -1,0 +1,159 @@
+/// Outside-judge tests compiling `@derive(std.JsonSchema)` output with `pkg/grammar`'s JSON Schema
+/// compiler and checking real `std.Json`-encoded values and invalid inputs.
+namespace grammar
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+priv enum JsdColor {
+    Red,
+    DarkBlue,
+}
+
+/// Strict request payload.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct JsdRequest {
+    /// Required name.
+    priv name: str,
+    priv count: u8 = 5,
+    priv color: Option<JsdColor>,
+    @std.Json(omit_empty: true)
+    priv patch: std.FieldPatch<i16>,
+    priv tags: Vec<str> = [],
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct JsdCommon {
+    priv trace: str,
+    @std.Json(omit_empty: true)
+    priv note: std.FieldPatch<str>,
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct JsdFlattened {
+    priv id: u16,
+    @std.Json(flatten)
+    priv common: JsdCommon,
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+priv enum JsdTagged {
+    Ping,
+    Move { x: i8, y: i8 },
+}
+
+@derive(Copy, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv enum JsdExternal {
+    Idle,
+    Run { speed: u8 },
+    Pair(bool, u8),
+}
+
+priv fn jsd_make_vocab() -> u64 {
+    let offs: Vec<u32> = [0u32]
+    let data: Vec<u8> = []
+    for b in b"<eos>" { data.push(b) }
+    offs.push(data.len().to_u32())
+    for bi in 0u32..256u32 {
+        data.push(bi.to_u8())
+        offs.push(data.len().to_u32())
+    }
+    let stops: [u32; 1] = [0u32]
+    let no_sp: [u32; 0] = []
+    impl_vocab_new_ex(offs.view_of(), data.view_of(), stops, no_sp, 257u32, FLAG_ZERO_TAIL_PAD, DIALECT_RFC8259)
+}
+
+priv fn jsd_compile(vh: u64, schema: str) -> u64 {
+    let err: [i32; 1] = [0i32]
+    let flags = FLAG_ANY_WHITESPACE | FLAG_ANY_ORDER
+    let gh = impl_compile_json_schema_ex(vh, schema, flags, DIALECT_RFC8259.to_i32(), mut err)
+    assert gh != 0u64 && err[0] == 0i32
+    gh
+}
+
+priv fn jsd_accepts(gh: u64, input: str) -> bool {
+    let mh = impl_matcher_new(gh)
+    assert mh != 0u64
+    defer impl_matcher_free(mh)
+    impl_matcher_accept_bytes(mh, input) == 1i32 && impl_matcher_is_complete(mh) == 1i32
+}
+
+test "pkg/grammar validates derived struct schema against std.Json output and invalid inputs" {
+    let vh = jsd_make_vocab()
+    assert vh != 0u64
+    defer impl_vocab_free(vh)
+
+    let schema = JsdRequest.json_schema().encode()
+    let gh = jsd_compile(vh, schema)
+    defer impl_grammar_free(gh)
+
+    let r1 = JsdRequest { name: "a", count: 10, color: .Some(.DarkBlue), patch: .Set(-3), tags: ["x"] }
+    let r2 = JsdRequest { name: "b", count: 0, color: .None, patch: .Clear, tags: [] }
+    let r3 = JsdRequest { name: "c", count: 255, color: .None, patch: .Unchanged, tags: [] }
+    assert jsd_accepts(gh, std.json.encode(r1))
+    assert jsd_accepts(gh, std.json.encode(r2))
+    assert jsd_accepts(gh, std.json.encode(r3))
+    assert jsd_accepts(gh, "{\"name\":\"minimal\"}")
+    assert jsd_accepts(gh, "{\"name\":\"ok\",\"color\":null,\"patch\":null}")
+
+    // Missing required key, wrong type, out-of-range u8, unknown key, null on defaulted non-Option, bad enum.
+    assert !jsd_accepts(gh, "{}")
+    assert !jsd_accepts(gh, "{\"name\":123}")
+    assert !jsd_accepts(gh, "{\"name\":\"a\",\"count\":256}")
+    assert !jsd_accepts(gh, "{\"name\":\"a\",\"count\":-1}")
+    assert !jsd_accepts(gh, "{\"name\":\"a\",\"extra\":1}")
+    assert !jsd_accepts(gh, "{\"name\":\"a\",\"count\":null}")
+    assert !jsd_accepts(gh, "{\"name\":\"a\",\"color\":\"green\"}")
+    assert !jsd_accepts(gh, "{\"name\":\"a\",\"patch\":\"nope\"}")
+}
+
+test "pkg/grammar validates derived flattened struct schema" {
+    let vh = jsd_make_vocab()
+    assert vh != 0u64
+    defer impl_vocab_free(vh)
+
+    let gh = jsd_compile(vh, JsdFlattened.json_schema().encode())
+    defer impl_grammar_free(gh)
+
+    let f1 = JsdFlattened { id: 1, common: JsdCommon { trace: "t1", note: .Unchanged } }
+    let f2 = JsdFlattened { id: 2, common: JsdCommon { trace: "t2", note: .Clear } }
+    let f3 = JsdFlattened { id: 3, common: JsdCommon { trace: "t3", note: .Set("hi") } }
+    assert jsd_accepts(gh, std.json.encode(f1))
+    assert jsd_accepts(gh, std.json.encode(f2))
+    assert jsd_accepts(gh, std.json.encode(f3))
+    assert !jsd_accepts(gh, "{\"id\":1}")
+    assert !jsd_accepts(gh, "{\"id\":1,\"trace\":9}")
+}
+
+test "pkg/grammar validates derived unit, internally tagged, and externally tagged enums" {
+    let vh = jsd_make_vocab()
+    assert vh != 0u64
+    defer impl_vocab_free(vh)
+
+    let g_color = jsd_compile(vh, JsdColor.json_schema().encode())
+    defer impl_grammar_free(g_color)
+    assert jsd_accepts(g_color, std.json.encode(JsdColor.Red))
+    assert jsd_accepts(g_color, std.json.encode(JsdColor.DarkBlue))
+    assert !jsd_accepts(g_color, "\"green\"")
+    assert !jsd_accepts(g_color, "null")
+
+    let g_tagged = jsd_compile(vh, JsdTagged.json_schema().encode())
+    defer impl_grammar_free(g_tagged)
+    assert jsd_accepts(g_tagged, std.json.encode(JsdTagged.Ping))
+    assert jsd_accepts(g_tagged, std.json.encode(JsdTagged.Move { x: -1, y: 127 }))
+    assert !jsd_accepts(g_tagged, "{\"kind\":\"unknown\"}")
+    assert !jsd_accepts(g_tagged, "{\"kind\":\"ping\",\"extra\":1}")
+    assert !jsd_accepts(g_tagged, "{\"kind\":\"move\",\"x\":1}")
+
+    let g_ext = jsd_compile(vh, JsdExternal.json_schema().encode())
+    defer impl_grammar_free(g_ext)
+    assert jsd_accepts(g_ext, std.json.encode(JsdExternal.Idle))
+    assert jsd_accepts(g_ext, std.json.encode(JsdExternal.Run { speed: 42 }))
+    assert jsd_accepts(g_ext, std.json.encode(JsdExternal.Pair(true, 7)))
+    assert !jsd_accepts(g_ext, "\"Unknown\"")
+    assert !jsd_accepts(g_ext, "{\"Run\":{\"speed\":42},\"extra\":1}")
+    assert !jsd_accepts(g_ext, "{\"Run\":{\"speed\":42,\"extra\":1}}")
+    assert !jsd_accepts(g_ext, "{\"Pair\":{\"0\":\"bad\",\"1\":7}}")
+}
