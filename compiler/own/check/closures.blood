@@ -477,8 +477,36 @@ priv fn check_remap_local_u32(index: u32, renames: blood.cfg.Renames) -> u32 fai
     let id: blood.LocalId = blood.Ordinal.of(index.to_u64())
     blood.Ordinal.index(blood.cfg.MapIds.map_ids(id, renames)?).to_u32()
 }
+@derive(Copy)
+priv enum RemapLocals { Exact, PadPrefix }
+
+priv fn check_cfg_is_empty(g: blood.cfg.Cfg) -> bool {
+    g.locals.rows.len() == 0 && g.blocks.rows.len() == 0 && g.ops.rows.len() == 0
+        && g.paths.rows.len() == 0 && g.places.rows.len() == 0 && g.closures.rows.len() == 0
+        && g.capture_facts.len() == 0 && g.spliced_calls.len() == 0
+        && g.header.from.len() == 0 && g.header.publish_local is .None
+}
+
+priv fn check_remap_closure(cl: blood.cfg.CfgClosure, mapping: Vec<blood.LocalId>, renames: blood.cfg.Renames, mode: RemapLocals) -> blood.cfg.CfgClosure fails { blood.Unsupported } {
+    blood.cfg.CfgClosure {
+        params: blood.cfg.MapIds.map_ids(cl.params, renames)?,
+        captures: blood.cfg.MapIds.map_ids(cl.captures, renames)?,
+        capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg_in(cl.body, mapping, mode)?,
+        // A block literal's exits name the enclosing graph's blocks and temps, which keep their ids.
+        inline: cl.inline.clone(), adapter: cl.adapter
+    }
+}
+
 /// A closure body that does not remap is malformed, refused where it starts.
 priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    check_remap_cfg_in(g, mapping, RemapLocals.Exact)?
+}
+
+/// Remap `g`'s local ids through `mapping`. `PadPrefix` grows a shorter `capture_facts` snapshot's
+/// local table to `mapping.len()` using a lazily interned `TyNode.Unit` (never `g.header.ret`),
+/// skipping empty placeholder graphs.
+priv fn check_remap_cfg_in(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>, mode: RemapLocals) -> blood.cfg.Cfg fails { blood.Unsupported } {
+    if check_cfg_is_empty(g) { return g.clone() }
     let renames = blood.cfg.Renames {
         blocks: .Same, temps: .Same, sites: .Same, places: .Same,
         locals: .Prefix { rows: mapping.view_of() },
@@ -487,7 +515,7 @@ priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.
     }
     let site = own_point_site(g, blood.cfg.Point.BlockEntry { block: g.entry })
     let out = g.clone()
-    // A closure inherits its parent's empty callback ceilings in the parent's local ids.
+    // A closure inherits its parent's empty or self-only callback ceilings in the parent's local ids.
     out.header.from = []
     for row in g.header.from {
         let (root, origins) = match row.root {
@@ -502,6 +530,11 @@ priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.
     }
     if out.header.publish_local is Option.Some(pl) {
         out.header.publish_local = Option.Some(check_remap_local_u32(pl, renames)?)
+    }
+    if mode is RemapLocals.PadPrefix && g.locals.rows.len() < mapping.len() {
+        let pad_ty = blood.cfg.ensure_unit_ty(mut out.types)
+        let pad = blood.cfg.CfgLocal { ty: pad_ty, binder: blood.Binder.View, role: blood.LocalRole.User }
+        out.locals = blood.Column.from_rows(Vec.filled(mapping.len(), pad))
     }
     for i in 0..g.locals.rows.len() {
         let src_id: blood.LocalId = blood.Ordinal.of(i)
@@ -522,16 +555,15 @@ priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.
         let op = blood.cfg.MapIds.map_ids(g.ops.rows[i], renames)?
         own_put(mut out.ops, blood.Ordinal.of(i), move op, site)?
     }
+    for i in 0..g.spliced_calls.len() {
+        out.spliced_calls[i].callee = blood.cfg.MapIds.map_ids(g.spliced_calls[i].callee, renames)?
+    }
     for i in 0..g.closures.rows.len() {
-        let cl = g.closures.rows[i]
-        let mapped = blood.cfg.CfgClosure {
-            params: blood.cfg.MapIds.map_ids(cl.params, renames)?,
-            captures: blood.cfg.MapIds.map_ids(cl.captures, renames)?,
-            capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg(cl.body, mapping)?,
-            // A block literal's exits name the enclosing graph's blocks and temps, which keep their ids.
-            inline: cl.inline.clone(), adapter: cl.adapter
-        }
+        let mapped = check_remap_closure(g.closures.rows[i], mapping, renames, mode)?
         own_put(mut out.closures, blood.Ordinal.of(i), move mapped, site)?
+    }
+    for i in 0..g.capture_facts.len() {
+        out.capture_facts[i] = check_remap_closure(g.capture_facts[i], mapping, renames, RemapLocals.PadPrefix)?
     }
     out
 }

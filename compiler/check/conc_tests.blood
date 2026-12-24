@@ -741,9 +741,9 @@ test "conc fork pins outcome box cell as capture 0 even when body calls an outer
     assert cap0_ty is blood.TyNode.Int { signed: false, bits: 64 }
     let r_triv = ct_check("namespace t; fn f(x: u64, y: u64) -> u64 needs { std.tasks.Tasks } { race { a(x), b(y) } }")?
     assert r_triv.closures.rows.len() == 2u64
-    let r_drop = ct_check("namespace t; fn f(h1: std.Vec<u64>, h2: std.Vec<u64>) -> std.Vec<u64> needs { std.tasks.Tasks } { race { h1, h2 } }")?
+    let r_drop = ct_check("namespace t; fn f(mk1: () -> std.Vec<u64> from {}, mk2: () -> std.Vec<u64> from {}) -> std.Vec<u64> needs { std.tasks.Tasks } { race { mk1(), mk2() } }")?
     assert r_drop.closures.rows.len() == 3u64
-    let a_drop = ct_check("namespace t; fn f(h1: std.Vec<u64>, h2: std.Vec<u64>) -> (std.Vec<u64>, std.Vec<u64>) needs { std.tasks.Tasks } { all { h1, h2 } }")?
+    let a_drop = ct_check("namespace t; fn f(mk1: () -> std.Vec<u64> from {}, mk2: () -> std.Vec<u64> from {}) -> (std.Vec<u64>, std.Vec<u64>) needs { std.tasks.Tasks } { all { mk1(), mk2() } }")?
     assert a_drop.closures.rows.len() == 3u64
 }
 
@@ -1061,14 +1061,24 @@ test "a synthesized race joins live winners in either order around a failing arm
     assert ct_graph(last)
 }
 
-/// T0348 P0 regression (updated once #1318 landed capture-escape tracking and `c_isolated`
-/// stopped leaking the enclosing `@conc:scope` into worker bodies): nested capturing inline blocks
-/// still refuse with `Feature.Closure`, nested `race` works, mutable nested `parallel` captures
-/// stay rejected, and nested `fork` inside a task body stays `capture_not_portable` until
-/// `compiler/own/crossing.blood` (`cx_spawn`) exempts the `Tasks.token` `CellStoreAt` init.
+/// T0348 P0 regression (updated for capturing inline blocks inside lifted closures): inline blocks
+/// inside `fork` may read/mutate worker-local state and read outer scalar or `Shareable` values,
+/// while mutating an outer local rejects as `capture_not_portable` and moving an outer non-copy,
+/// heap, or linear local rejects as `WorkerViolation` at the move span. Nested `race` works,
+/// mutable nested `parallel` captures stay rejected, and nested `fork` inside a task body stays
+/// `capture_not_portable` until `compiler/own/crossing.blood` (`cx_spawn`) exempts the
+/// `Tasks.token` `CellStoreAt` init.
 test "nested capturing lifted closures preserve inline-block, crossing, and escape refusals" {
     let f = "namespace t; fn f(x: u64) -> u64 needs { std.tasks.Tasks }"
-    assert ct_refusal("std.tasks.Task<str, std.tasks.NoError>", "let n: u64 = 0; scope { fork { tap() { n += 1u64; \"hi\" } } }") == blood.Feature.Closure.name()
+    assert ct_crossing_status("$f { scope { let tk = fork { let inner: u64 = 1u64; tap() { inner += 1u64; \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); x } }") == "ok"
+    assert ct_crossing_status("$f { scope { let tk = fork { tap() { let _ = x; \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); x } }") == "ok"
+    assert ct_crossing_status("namespace t; fn f(sh: std.sync.Shared<u64>) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let _ = use_shared(sh); \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }") == "ok"
+    assert ct_crossing_status("$f { let n: u64 = 0; scope { let tk = fork { tap() { n += 1u64; \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); n } }") == "capture_not_portable"
+    assert ct_crossing_status("$f { let n: u64 = 0; scope { let tk = fork { tap() { tap() { n += 1u64; \"hi\" } } }; let _ = std.tasks.Task.join_ok(move tk); n } }") == "capture_not_portable"
+    assert ct_check_task_move_diag("namespace t; fn f(move h: t.Handle) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let taken = move h; let _ = peek_handle(taken); \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
+    assert ct_check_task_move_diag("namespace t; fn f(move s: str) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let taken = move s; let _ = use_str(taken); \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
+    assert ct_check_task_move_diag("namespace t; fn f(move e: t.MyErr) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { let _ = move e; \"hi\" } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
+    assert ct_check_task_move_diag("namespace t; fn f(move s: str) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { tap() { s } }; let _ = std.tasks.Task.join_ok(move tk); 0u64 } }", "a `fork` job")?
     assert ct_crossing_status("$f { scope { let o = fork { scope { let i = fork { x }; std.tasks.Task.join_ok(move i) } }; std.tasks.Task.join_ok(move o) } }") == "capture_not_portable"
     assert ct_crossing_status("$f { race { race { x, 1u64 }, 2u64 } }") == "ok"
     assert ct_crossing_status("$f { let n: u64 = 0; parallel(|y: u64| -> u64 { parallel(|z: u64| -> u64 { n = y + z; n }) }) }") == "capture_not_portable"
@@ -1101,7 +1111,7 @@ test "conc fork skips drop thunk for trivial linear returns, emits cell_drop_at 
     // drop thunk so monomorphization drops owned buffers (without `LinearNotConsumed` on `dead_l`).
     for item in [
         ("wide", "namespace t; fn f(x: u64) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { make_wide(x) }; drop_wide(std.tasks.Task.join_ok(move tk)) } }"),
-        ("gen", "namespace t; fn f<T: ?Discard + std.Portable>(move x: T, consume: |move std.tasks.Task<T, std.tasks.NoError>| -> ()) needs { std.tasks.Tasks } { scope { let tk = fork { x }; consume(move tk) } }"),
+        ("gen", "namespace t; fn f<T: ?Discard + std.Portable>(mk: fn() -> T, consume: (move std.tasks.Task<T, std.tasks.NoError>) -> ()) needs { std.tasks.Tasks } { scope { let tk = fork { let g = mk; g() }; consume(move tk) } }"),
         ("err", "namespace t; fn f(x: u64) -> u64 needs { std.tasks.Tasks } { scope { let tk = fork { may_fail_heap(x)? }; match std.tasks.Task.join(move tk) { std.Result.Ok { value } => drop_handle(move value), std.Result.Err { .. } => 0u64 } } }"),
     ] {
         let (tag, src) = item

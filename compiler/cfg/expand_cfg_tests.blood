@@ -1641,7 +1641,7 @@ test "P0-4 Part 1: non-inline SigEscaping.Callback refuses non-liftable trailing
     let _ = child.emit(Op.Fill { dst: outer_p, src: next })?
     child.return_value(next)?
     let body = child.finish(blood.Sigs.empty())?
-    // BodyKind.Inline records outer Op.Fill under Binder.View in capture_modes; x_inline_changes_outer must still catch it.
+    // Even if a synthetic inline block records an outer Op.Fill under Binder.View, x_inline_changes_outer must still catch it.
     let frame = blood.check.ClosureFrame { boundary, params: [p_vw], captures: [outer], modes: [blood.Binder.View] }
     let ct = b.block_closure(frame, move body, blood.Ordinal.of(14), [])?
     let res = xt_call(mut b, 2, [Arg.Temp { temp: ct }], [blood.Binder.View], [])?
@@ -4476,9 +4476,10 @@ test "CFGR-2: x_body_mutates_local, _has, and x_capture_needs_mut preserve exact
     assert !x_body_mutates_local_has(x, oob, l_str, XTyQuery.NonPureBits, 0)
     assert x_capture_needs_mut(x, oob, l_str, 0)
 
-    // Nested closure with sibling Mut capture (target itself is View): Direct returns true, others false.
+    // Nested closure with sibling Mut capture (target itself is View): all three return false for l_str, true for l_other.
     let other_mut = xt_cfgr_closure_body(0)
-    assert x_body_mutates_local(x, other_mut, l_str, 0)
+    assert !x_body_mutates_local(x, other_mut, l_str, 0)
+    assert x_body_mutates_local(x, other_mut, l_other, 0)
     assert !x_body_mutates_local_has(x, other_mut, l_str, XTyQuery.NonPureBits, 0)
     assert !x_capture_needs_mut(x, other_mut, l_str, 0)
 
