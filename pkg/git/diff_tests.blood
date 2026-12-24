@@ -547,7 +547,7 @@ priv layer StatFaultFs(
     ..
 }
 
-test "worktree relative path validation rejects unsafe segments" {
+test "worktree relative path validation rejects invalid segments" {
     let posix = std.path.PathFlavor.Posix
     let windows = std.path.PathFlavor.Windows
     assert worktree_rel_safe(b"file.txt", posix)

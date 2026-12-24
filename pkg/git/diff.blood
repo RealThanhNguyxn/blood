@@ -1108,7 +1108,10 @@ pub fn diff_index_to_worktree(
             std.text.clear(mut path_scratch)
             std.text.push(mut path_scratch, repo.root)
             std.text.push_byte(mut path_scratch, '/')
-            let utf8_ok: bool = try { std.text.push_utf8(mut path_scratch, raw_rel)?; true } catch { std.Malformed { .. } => false }
+            let utf8_ok: bool = try {
+                std.text.push_utf8(mut path_scratch, raw_rel)?
+                true
+            } catch { std.Malformed { .. } => false }
             if !utf8_ok {
                 std.text.push(mut path_scratch, std.text.from_utf8_lossy(raw_rel))
             }
