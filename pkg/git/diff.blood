@@ -190,7 +190,7 @@ priv fn canonical_file_mode(mode: u32) -> u32 {
 
 /// Charges one visited tree entry against `max_entries`.
 priv fn take_tree_entry(mut visited: u64, max_entries: u64) fails { git.Error } {
-    if visited >= max_entries { fail git.Error.EntryLimitExceeded { limit: max_entries } }
+    if visited >= max_entries { fail .EntryLimitExceeded(max_entries) }
     visited += 1
 }
 

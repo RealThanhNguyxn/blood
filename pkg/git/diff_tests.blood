@@ -265,9 +265,8 @@ test "tree-to-index budget charges entries and honors cache-tree skips" {
         tree_ext.push(0)
         tree_ext.push_str("4 0\n")
         for j in 0..flat.raw_len() { tree_ext.push(flat.byte(j)) }
-        let cached_paths: Vec<Vec<u8>> = [test_raw_bytes(b"a"), test_raw_bytes(b"b"), test_raw_bytes(b"c"), test_raw_bytes(b"d")]
         let cached_bytes = build_test_index_v2_with_tree(
-            cached_paths, [file_mode, file_mode, file_mode, file_mode], [blob_a, blob_a, blob_a, blob_a], tree_ext.view_of(),
+            flat_paths, [file_mode, file_mode, file_mode, file_mode], [blob_a, blob_a, blob_a, blob_a], tree_ext.view_of(),
         )
         let cached_ix = git.index.parse_with(cached_bytes.view_of(), git.index.Options.with_oids())?
         assert cached_ix.is_sorted()
@@ -281,11 +280,14 @@ test "tree-to-index budget charges entries and honors cache-tree skips" {
 // ---------------------------------------------------------------------------------------------
 
 test "worktree outer, nested, and in-repo parent symlinks report Deleted" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("blood-git-diff-parentlink")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let flavor = std.path.host_flavor()
         let repo_dir = std.path.join_in(flavor, tmp.path(), "repo")
+        let sub_dir = std.path.join_in(flavor, repo_dir, "sub")
+        let nested_dir = std.path.join_in(flavor, sub_dir, "nested")
         std.sys.Fs.make_dir_all(repo_dir)?
         let _ = git_ok(repo_dir, ["init", "-q", "-b", "main"])?
         write_rel(repo_dir, "sub/nested/file.txt", "tracked\n")?
@@ -303,23 +305,24 @@ test "worktree outer, nested, and in-repo parent symlinks report Deleted" {
         let ix = git.index.read_with(repo.git_dir, git.index.Options.with_oids())?
         let idx = index_entry_index(ix, "sub/nested/file.txt")
 
-        std.sys.Fs.remove_tree(std.path.join_in(flavor, repo_dir, "sub"))?
-        std.sys.Fs.symlink(outside, std.path.join_in(flavor, repo_dir, "sub"))?
+        std.sys.Fs.remove_tree(sub_dir)?
+        std.sys.Fs.symlink(outside, sub_dir)?
         assert_parent_deleted(repo, ix, idx, "sub/nested/file.txt")?
 
-        std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "sub"))?
-        std.sys.Fs.make_dir_all(std.path.join_in(flavor, repo_dir, "sub"))?
-        std.sys.Fs.symlink(outside_inner, std.path.join_in(flavor, repo_dir, "sub/nested"))?
+        std.sys.Fs.remove(sub_dir)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.symlink(outside_inner, nested_dir)?
         assert_parent_deleted(repo, ix, idx, "sub/nested/file.txt")?
 
-        std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "sub/nested"))?
-        std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "sub"))?
-        std.sys.Fs.symlink(other_dir, std.path.join_in(flavor, repo_dir, "sub"))?
+        std.sys.Fs.remove(nested_dir)?
+        std.sys.Fs.remove(sub_dir)?
+        std.sys.Fs.symlink(other_dir, sub_dir)?
         assert_parent_deleted(repo, ix, idx, "sub/nested/file.txt")?
     }
 }
 
 test "worktree checks accept a symlinked repository root" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("blood-git-diff-rootlink")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -368,7 +371,7 @@ test "bare repositories and empty worktree roots skip worktree checks" {
 
         assert git.diff.check_worktree_entry(repo, ix, idx, 0)? is .Some
         let bare_repo = git.Repo {
-            root: repo_dir.clone(), git_dir: repo.git_dir.clone(), common_dir: repo.common_dir.clone(),
+            root: repo_dir, git_dir: repo.git_dir.clone(), common_dir: repo.common_dir.clone(),
             prefix: repo.prefix.clone(), bare: true,
         }
         assert git.diff.check_worktree_entry(bare_repo, ix, idx, 0)? is .None
@@ -419,6 +422,7 @@ test "worktree containment handles non-directory and missing parents" {
 }
 
 test "worktree leaf reads preserve typechange behavior" {
+    let has_symlinks = !(std.os.target() is .Windows)
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("blood-git-diff-leaf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -427,20 +431,18 @@ test "worktree leaf reads preserve typechange behavior" {
         std.sys.Fs.make_dir_all(repo_dir)?
         let _ = git_ok(repo_dir, ["init", "-q", "-b", "main"])?
         write_rel(repo_dir, "regular.txt", "regular\n")?
-        std.sys.Fs.symlink("regular.txt", std.path.join_in(flavor, repo_dir, "link.txt"))?
+        if has_symlinks {
+            std.sys.Fs.symlink("regular.txt", std.path.join_in(flavor, repo_dir, "link.txt"))?
+        }
         write_rel(repo_dir, "dir_target.txt", "file\n")?
         write_rel(repo_dir, "link_target.txt", "file\n")?
         let _ = git_ok(repo_dir, ["add", "-A"])?
         let _ = git_ok_dated(repo_dir, ["commit", "-q", "-m", "init"], "1700000000 +0000")?
 
-        let outside_file = std.path.join_in(flavor, tmp.path(), "outside.txt")
-        std.sys.Fs.write(outside_file, b"outside-secret\n")?
         let repo = git.open(repo_dir)?
         let ix = git.index.read_with(repo.git_dir, git.index.Options.with_oids())?
         let regular_idx = index_entry_index(ix, "regular.txt")
-        let link_idx = index_entry_index(ix, "link.txt")
         let dir_idx = index_entry_index(ix, "dir_target.txt")
-        let link_target_idx = index_entry_index(ix, "link_target.txt")
 
         assert git.diff.check_worktree_entry(repo, ix, regular_idx, 0)? is .None
         let clean_all = git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
@@ -453,6 +455,19 @@ test "worktree leaf reads preserve typechange behavior" {
         assert modified_diff.kind is .Modified
         assert modified_diff.path == "regular.txt"
 
+        std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "dir_target.txt"))?
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, repo_dir, "dir_target.txt"))?
+        let replaced_dir = git.diff.check_worktree_entry(repo, ix, dir_idx, 0)?
+        assert replaced_dir is .Some
+        let .Some(replaced_diff) = replaced_dir else { return }
+        assert replaced_diff.kind is .Deleted
+
+        if !has_symlinks { return }
+        let link_idx = index_entry_index(ix, "link.txt")
+        let link_target_idx = index_entry_index(ix, "link_target.txt")
+        let outside_file = std.path.join_in(flavor, tmp.path(), "outside.txt")
+        std.sys.Fs.write(outside_file, b"outside-secret\n")?
+
         std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "link.txt"))?
         std.sys.Fs.symlink("dir_target.txt", std.path.join_in(flavor, repo_dir, "link.txt"))?
         let link_modified = git.diff.check_worktree_entry(repo, ix, link_idx, 0)?
@@ -460,13 +475,6 @@ test "worktree leaf reads preserve typechange behavior" {
         let .Some(link_modified_diff) = link_modified else { return }
         assert link_modified_diff.kind is .Modified
         assert link_modified_diff.path == "link.txt"
-
-        std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "dir_target.txt"))?
-        std.sys.Fs.make_dir_all(std.path.join_in(flavor, repo_dir, "dir_target.txt"))?
-        let replaced_dir = git.diff.check_worktree_entry(repo, ix, dir_idx, 0)?
-        assert replaced_dir is .Some
-        let .Some(replaced_diff) = replaced_dir else { return }
-        assert replaced_diff.kind is .Deleted
 
         std.sys.Fs.remove(std.path.join_in(flavor, repo_dir, "link_target.txt"))?
         std.sys.Fs.symlink(outside_file, std.path.join_in(flavor, repo_dir, "link_target.txt"))?
@@ -485,6 +493,7 @@ test "worktree leaf reads preserve typechange behavior" {
 }
 
 test "intent-to-add under a symlinked parent reports Deleted" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("blood-git-diff-ita")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -523,13 +532,13 @@ priv fn stat_calls(calls: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
 
 /// Counts metadata lookups (the `std.sys.Fs.lstat` path delegates to `stat`) and optionally fails
 /// one exact path with the supplied `IoKind`.
-priv layer StatFaultFs(
-    calls: std.sync.Shared<std.sync.Atomic<u64>>, fail_path: str, fail_kind: std.sys.IoKind,
+priv layer Fs.StatFault(
+    calls: std.sync.Shared<std.sync.Atomic<u64>>, fault: Option<(str, std.sys.IoKind)>,
 ): std.sys.Fs needs { std.sys.Fs } {
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         let _ = calls.with { a => a.fetch_add(1, .Relaxed) }
-        if fail_path.len() > 0 && path == fail_path {
-            fail std.sys.io(fail_kind, path)
+        if fault is .Some((fail_path, fail_kind)) {
+            if path == fail_path { fail std.sys.io(fail_kind, path) }
         }
         std.sys.Fs.stat(path)?
     }
@@ -573,7 +582,7 @@ test "worktree parent validation checks real directories and propagates fault ki
 
         let single_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move single_calls)
-        let single_ok = provide { StatFaultFs(single_calls, "", .Denied) } {
+        let single_ok = provide { Fs.StatFault(single_calls, .None) } {
             worktree_parents_real(root, "file.txt", flavor)?
         }
         assert single_ok
@@ -581,7 +590,7 @@ test "worktree parent validation checks real directories and propagates fault ki
 
         let sub_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move sub_calls)
-        let sub_ok = provide { StatFaultFs(sub_calls, "", .Denied) } {
+        let sub_ok = provide { Fs.StatFault(sub_calls, .None) } {
             worktree_parents_real(root, "sub/file.txt", flavor)?
         }
         assert sub_ok
@@ -589,7 +598,7 @@ test "worktree parent validation checks real directories and propagates fault ki
 
         let missing_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move missing_calls)
-        let missing_ok = provide { StatFaultFs(missing_calls, "", .Denied) } {
+        let missing_ok = provide { Fs.StatFault(missing_calls, .None) } {
             worktree_parents_real(root, "missing/file.txt", flavor)?
         }
         assert !missing_ok
@@ -597,7 +606,7 @@ test "worktree parent validation checks real directories and propagates fault ki
 
         let regular_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move regular_calls)
-        let regular_ok = provide { StatFaultFs(regular_calls, "", .Denied) } {
+        let regular_ok = provide { Fs.StatFault(regular_calls, .None) } {
             worktree_parents_real(root, "regular/file.txt", flavor)?
         }
         assert !regular_ok
@@ -607,7 +616,7 @@ test "worktree parent validation checks real directories and propagates fault ki
         let denied_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move denied_calls)
         let denied = try {
-            let _ = provide { StatFaultFs(denied_calls, fail_path, .Denied) } {
+            let _ = provide { Fs.StatFault(denied_calls, .Some((fail_path.clone(), .Denied))) } {
                 worktree_parents_real(root, "sub/file.txt", flavor)?
             }
             false
@@ -620,7 +629,7 @@ test "worktree parent validation checks real directories and propagates fault ki
 
         let not_dir_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move not_dir_calls)
-        let not_dir_ok = provide { StatFaultFs(not_dir_calls, fail_path, .NotDir) } {
+        let not_dir_ok = provide { Fs.StatFault(not_dir_calls, .Some((fail_path.clone(), .NotDir))) } {
             worktree_parents_real(root, "sub/file.txt", flavor)?
         }
         assert !not_dir_ok
@@ -630,9 +639,9 @@ test "worktree parent validation checks real directories and propagates fault ki
         let ix = git.index.crafted_index(["sub/file.txt"], [oid])
         let below_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move below_calls)
-        let below_path = std.path.join_in(flavor, root, "sub/file.txt")
+        let below_path = std.path.join_in(flavor, fail_path, "file.txt")
         let verified: Option<str> = .None
-        let below = provide { StatFaultFs(below_calls, fail_path, .NotDir) } {
+        let below = provide { Fs.StatFault(below_calls, .Some((fail_path, .NotDir))) } {
             check_worktree_entry_below(root, "sub/file.txt", b"sub/file.txt", flavor, below_path, ix, 0, 0, mut verified)?
         }
         assert below is .Some
@@ -645,7 +654,7 @@ test "worktree parent validation checks real directories and propagates fault ki
         let zero_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move zero_calls)
         let zero_verified: Option<str> = .None
-        let invalid_below = provide { StatFaultFs(zero_calls, "", .Denied) } {
+        let invalid_below = provide { Fs.StatFault(zero_calls, .None) } {
             check_worktree_entry_below(root, "/etc", b"/etc", flavor, "/etc", invalid_ix, 0, 0, mut zero_verified)?
         }
         assert invalid_below is .Some
@@ -657,6 +666,7 @@ test "worktree parent validation checks real directories and propagates fault ki
 }
 
 test "worktree leaf reads refuse symlinked paths" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("blood-git-diff-leaf-read")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -740,7 +750,7 @@ test "crafted traversal paths report Deleted without lstat or cache poisoning" {
             let path = std.text.from_utf8_lossy(e.path(invalid_ix))
             let calls = std.sync.Shared.new_atomic<u64>(0)
             defer std.sync.Shared.release_atomic(move calls)
-            let one = provide { git.diff.StatFaultFs(calls, "", .Denied) } {
+            let one = provide { git.diff.Fs.StatFault(calls, .None) } {
                 git.diff.check_worktree_entry(repo, invalid_ix, i, 0)?
             }
             assert one is .Some
@@ -751,7 +761,7 @@ test "crafted traversal paths report Deleted without lstat or cache poisoning" {
         }
         let bulk_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move bulk_calls)
-        let all = provide { git.diff.StatFaultFs(bulk_calls, "", .Denied) } {
+        let all = provide { git.diff.Fs.StatFault(bulk_calls, .None) } {
             git.diff.diff_index_to_worktree(repo, invalid_ix, git.diff.TreeDiffOptions.default())?
         }
         assert all.len() == invalid_ix.len()
@@ -765,7 +775,7 @@ test "crafted traversal paths report Deleted without lstat or cache poisoning" {
         let mixed_ix = crafted_index(mixed_paths, [fake_oid, fake_oid, sub_file_oid, root_file_oid])
         let mixed_calls = std.sync.Shared.new_atomic<u64>(0)
         defer std.sync.Shared.release_atomic(move mixed_calls)
-        let mixed = provide { git.diff.StatFaultFs(mixed_calls, "", .Denied) } {
+        let mixed = provide { git.diff.Fs.StatFault(mixed_calls, .None) } {
             git.diff.diff_index_to_worktree(repo, mixed_ix, git.diff.TreeDiffOptions.default())?
         }
         assert mixed.len() == 2
