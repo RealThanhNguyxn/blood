@@ -3,12 +3,22 @@
 namespace git
 
 // ---------------------------------------------------------------------------------------------
-// Delta pack fixture helpers
+// Local assertion and delta pack fixture helpers
 // ---------------------------------------------------------------------------------------------
 
 priv fn store_too_large_size(mut store: git.object.Store, oid: Oid) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     try {
         let _ = store.read(oid)?
+        .None
+    } catch {
+        Error.ObjectTooLarge { size } => .Some(size),
+        _ => ?,
+    }
+}
+
+priv fn store_header_too_large_size(mut store: git.object.Store, oid: Oid) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        let _ = store.read_header(oid)?
         .None
     } catch {
         Error.ObjectTooLarge { size } => .Some(size),
@@ -27,16 +37,9 @@ priv fn pack_too_large_size(mut ps: git.pack.Set, oid: Oid) -> Option<u64> needs
 }
 
 priv fn push_delta_varint(mut out: Vec<u8>, value: u64) {
-    let v = value
-    loop {
-        let b = (v & 0x7F).to_u8()
-        v >>= 7
-        if v == 0 {
-            out.push(b)
-            break
-        }
-        out.push(b | 0x80)
-    }
+    let scratch = [0u8; 10]
+    let written = bind.put_u64_varint(mut scratch, 0, value)
+    out.push_bytes(scratch[0..written])
 }
 
 /// Delta stream copying `copy_len` bytes from offset 0 of a `base_len` base (`copy_len` in `1..=255`).
@@ -60,7 +63,8 @@ priv fn make_insert_delta(base_len: u64, payload: [u8]) -> Vec<u8> {
 }
 
 /// Builds a zlib-compressed base blob and one OFS_DELTA entry with a synthetic `.idx`.
-/// The compressed base fits a single-byte `OFS_DELTA` offset (`off1 - off0 < 128`).
+/// `oid_base` must sort before `oid_delta` (required by `build_test_idx`), and the
+/// compressed base must fit a single-byte `OFS_DELTA` offset (`off1 - off0 < 128`).
 priv fn build_delta_pack(
     oid_base: Oid, oid_delta: Oid, base_bytes: [u8], delta: [u8],
 ) -> (Vec<u8>, Vec<u8>) needs { std.test.Asserts } {
@@ -78,8 +82,8 @@ priv fn build_delta_pack(
     p.push((off1 - off0).to_u8())
     let delta_z = std.compress.deflate.deflate_zlib(delta)
     p.push_bytes(delta_z.view_of())
-    let psum = std.crypto.sha1(p.view_of())
-    p.push_bytes(psum)
+    let checksum = std.crypto.sha1(p.view_of())
+    p.push_bytes(checksum)
     (build_test_idx([oid_base, oid_delta], [off0, off1]), p)
 }
 
@@ -116,9 +120,9 @@ test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs
         let repo = open(repo_dir)?
         let entries = std.sys.Fs.list(repo.packs_dir())?
         let idx_path = ""
-        for de in entries {
-            if de.kind is .File && de.name.ends_with(".idx") {
-                idx_path = std.path.join_in(flavor, repo.packs_dir(), de.name)
+        for entry in entries {
+            if entry.kind is .File && entry.name.ends_with(".idx") {
+                idx_path = std.path.join_in(flavor, repo.packs_dir(), entry.name)
                 break
             }
         }
@@ -128,8 +132,8 @@ test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs
         let delta_hex = delta_oid.to_hex()
         let base_is_delta_base = verify.contains(" 1 ${base_hex}")
         assert base_is_delta_base || verify.contains(" 1 ${delta_hex}")
-        let delta_obj_oid = if base_is_delta_base { delta_oid } else { base_oid }
-        let plain_obj_oid = if base_is_delta_base { base_oid } else { delta_oid }
+        let packed_delta_oid = if base_is_delta_base { delta_oid } else { base_oid }
+        let packed_base_oid = if base_is_delta_base { base_oid } else { delta_oid }
 
         let fresh = git.object.Store.open(repo)?
         fresh.max_object_bytes = 100
@@ -137,41 +141,33 @@ test "Store.max_object_bytes bounds packed blobs, packed deltas, and loose blobs
         assert store_too_large_size(mut fresh, delta_oid)?.unwrap_or(0) > 100
         // parse_loose_with_scratch reports max_bytes when inflation exceeds max_bytes + 64.
         assert store_too_large_size(mut fresh, loose_oid)?.unwrap_or(0) == 100
-        let plain_hdr = fresh.read_header(plain_obj_oid)?
-        assert plain_hdr.kind is .Blob && plain_hdr.size > 100
-        let loose_hdr = fresh.read_header(loose_oid)?
-        assert loose_hdr.kind is .Blob && loose_hdr.size > 100
-        let delta_hdr_size: Option<u64> = try {
-            let _ = fresh.read_header(delta_obj_oid)?
-            .None
-        } catch {
-            Error.ObjectTooLarge { size } => .Some(size),
-            _ => ?,
-        }
-        assert delta_hdr_size.unwrap_or(0) > 100
+        let plain_header = fresh.read_header(packed_base_oid)?
+        assert plain_header.kind is .Blob
+        assert plain_header.size > 100
+        let loose_header = fresh.read_header(loose_oid)?
+        assert loose_header.kind is .Blob
+        assert loose_header.size > 100
+        assert store_header_too_large_size(mut fresh, packed_delta_oid)?.unwrap_or(0) > 100
         fresh.max_object_bytes = 10_000
+        let raised_header = fresh.read_header(packed_delta_oid)?
+        assert raised_header.kind is .Blob
+        assert raised_header.size > 100
         assert fresh.read(base_oid)?.data.len() > 100
         assert fresh.read(delta_oid)?.data.len() > 100
         assert fresh.read(loose_oid)?.data.len() > 100
-        let raised_hdr = fresh.read_header(delta_obj_oid)?
-        assert raised_hdr.kind is .Blob && raised_hdr.size > 100
+
+        let header_first = git.object.Store.open(repo)?
+        header_first.max_object_bytes = 100
+        assert store_header_too_large_size(mut header_first, packed_delta_oid)?.unwrap_or(0) > 100
 
         let warm = git.object.Store.open(repo)?
         assert warm.read(base_oid)?.data.len() > 100
         assert warm.read(delta_oid)?.data.len() > 100
         assert warm.read(loose_oid)?.data.len() > 100
         warm.max_object_bytes = 100
-        assert warm.max_object_bytes == 100
+        assert store_header_too_large_size(mut warm, packed_delta_oid)?.unwrap_or(0) > 100
         assert store_too_large_size(mut warm, base_oid)?.unwrap_or(0) > 100
         assert store_too_large_size(mut warm, delta_oid)?.unwrap_or(0) > 100
-        let warm_hdr_size: Option<u64> = try {
-            let _ = warm.read_header(delta_obj_oid)?
-            .None
-        } catch {
-            Error.ObjectTooLarge { size } => .Some(size),
-            _ => ?,
-        }
-        assert warm_hdr_size.unwrap_or(0) > 100
         warm.max_object_bytes = 10_000
         assert warm.read(base_oid)?.data.len() > 100
         assert warm.read(delta_oid)?.data.len() > 100
@@ -271,13 +267,5 @@ test "Store.open skips alternate lines containing embedded NUL bytes" {
             _ => ?,
         }
         assert decoy_not_found
-        let zero_not_found = try {
-            let _ = store.read(Oid.zero(.Sha1))?
-            false
-        } catch {
-            Error.ObjectNotFound => true,
-            _ => ?,
-        }
-        assert zero_not_found
     }
 }

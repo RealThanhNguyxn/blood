@@ -562,7 +562,7 @@ pub fn Store.read(mut store: Store, oid: git.Oid) -> Object needs { std.sys.Fs }
 
 /// Reads an object's `(kind, size)` header. Forwards `store.max_object_bytes` to the pack set:
 /// non-delta pack headers return `(kind, size)` without inflating, while delta headers resolve
-/// through `Set.read` and honor `max_object_bytes` (loose headers are parsed without checking
+/// through `git.pack.Set.read` and honor `max_object_bytes` (loose headers are parsed without checking
 /// `max_object_bytes`; compressed loose reads remain capped at 64 MiB).
 pub fn Store.read_header(mut store: Store, oid: git.Oid) -> Header needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if oid.format() != store.format { fail git.Error.InvalidOid }
