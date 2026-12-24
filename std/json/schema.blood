@@ -15,9 +15,10 @@
 /// - **Recursive types:** direct or mutual reachability back to the deriving type is refused;
 ///   write a manual `impl std.JsonSchema` following the resource rule above.
 /// - **Numeric decode contract:** `f32`, `f64`, and `std.json.Number` emit `{"type": "number"}`,
-///   matching what [[std.Json]] accepts on decode (finite floats and valid RFC 8259 numbers).
-///   On encode, `std.Json` writes `NaN`, infinities, and malformed `std.json.Number` text as
-///   `null`, which these schemas intentionally reject.
+///   matching the decoded JSON kind (and valid RFC 8259 numbers for `std.json.Number`); float
+///   magnitude and finite representability (for example, rejecting `1e400`) are checked by the
+///   [[std.Json]] decoder. On encode, `std.Json` writes `NaN`, infinities, and malformed
+///   `std.json.Number` text as `null`, which these schemas intentionally reject.
 /// - **`alias` + `deny_unknown_fields`:** refused because `additionalProperties: false` would
 ///   reject the alias on validation.
 /// - **Direct refined fields:** emit their base type's schema without parsing the predicate.
@@ -292,12 +293,14 @@ impl std.JsonSchema for str {
     fn json_schema() -> std.json.Value { schema_typed("string") }
 }
 
-/// Describes finite decoded `f32` values; `std.Json` encodes `NaN` and infinities as `null`.
+/// Matches the decoded JSON number kind; the decoder checks finite `f32` range, and `std.Json`
+/// encodes `NaN` and infinities as `null`.
 impl std.JsonSchema for f32 {
     fn json_schema() -> std.json.Value { schema_typed("number") }
 }
 
-/// Describes finite decoded `f64` values; `std.Json` encodes `NaN` and infinities as `null`.
+/// Matches the decoded JSON number kind; the decoder checks finite `f64` range, and `std.Json`
+/// encodes `NaN` and infinities as `null`.
 impl std.JsonSchema for f64 {
     fn json_schema() -> std.json.Value { schema_typed("number") }
 }

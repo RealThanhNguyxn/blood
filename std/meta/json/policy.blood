@@ -905,10 +905,9 @@ priv fn json_b_has_impl_memo(
 /// Whether `ty` in `b`'s arena implements the derived trait (`std.Json`): either directly in
 /// `s.implemented`, as `std.Vec<T>` / `std.Option<T>` / `std.FieldPatch<T>` / `std.Map<str, T>`
 /// whose element or value implements it, or as an instantiated non-`std` generic struct/enum whose
-/// head is covered by `Schema.implemented`
-/// ([[json_b_sealed_covers]]) and whose type arguments all implement it (since
-/// `Schema.implemented` only seals instances that appeared in `s.types`, not fresh substitutions
-/// built by `instantiated_shape` inside a flattened generic struct).
+/// head is covered by `Schema.implemented` ([[json_b_sealed_covers]]) and whose type arguments all
+/// implement it (since `Schema.implemented` only seals instances that appeared in `s.types`, not
+/// fresh substitutions built by `instantiated_shape` inside a flattened generic struct).
 priv fn json_b_has_impl(s: std.meta.Schema, b: std.meta.Builder, ty: std.meta.Ty, depth: u64) -> bool {
     if depth >= 32 { return false }
     let memo: JsonImplMemo = json_impl_memo_new(b.types.len())

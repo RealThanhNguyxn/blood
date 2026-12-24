@@ -8,6 +8,10 @@ priv enum JsonUnknownFields {
     Deny,
 }
 
+priv fn JsonUnknownFields.of(header: JsonHeaderPolicy) -> JsonUnknownFields {
+    if header.deny_unknown_fields { .Deny } else { .Allow }
+}
+
 priv struct JsonSchemaContext {
     priv op_name: str,
     priv value_def: std.meta.Def,
@@ -158,8 +162,8 @@ priv fn json_schema_refuse_alias(plan: JsonPlan) fails { std.meta.Refused } {
 }
 
 priv fn json_schema_list_expr(mut b: std.meta.Builder, exprs: Vec<std.meta.Expr>) -> std.meta.Expr {
-    let items: Vec<std.meta.ListItem> = [std.meta.ListItem.Value { expr } for expr in exprs]
-    std.meta.push_expr(mut b, std.meta.ExprNode.List { items, clause: .None })
+    let items: Vec<std.meta.ListItem> = [.Value { expr } for expr in exprs]
+    std.meta.push_expr(mut b, .List { items, clause: .None })
 }
 
 priv fn json_schema_val_bool(mut b: std.meta.Builder, cx: JsonSchemaContext, value: bool) -> std.meta.Expr {
@@ -392,14 +396,14 @@ priv fn json_schema_enum_expr(
         let never = json_schema_set_expr(mut b, cx, base, "not", any_val)
         return json_schema_with_doc(mut b, cx, never, doc)
     }
-    let unknown: JsonUnknownFields = if header.deny_unknown_fields { .Deny } else { .Allow }
+    let unknown = JsonUnknownFields.of(header)
     let wire_names: Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
     json_check_unique_variants(variants, wire_names)?
     let plans: Vec<JsonPlan> = []
     let all_unit = true
     for v in variants {
         let plan = json_plan_record_with_case(mut b, s, v.fields, s.target.id, .None, header.fields_case)?
-        json_refuse_deny_flatten(plan, v.name, unknown is .Deny)?
+        json_refuse_deny_flatten(plan, v.name, header.deny_unknown_fields)?
         if unknown is .Deny {
             json_schema_refuse_alias(plan)?
         }
@@ -477,9 +481,9 @@ pub fn std.meta.derive_json_schema(s: std.meta.Schema) -> std.meta.DerivePlan fa
         json_schema_refuse_cycle(s, target_info)?
         match target_info.shape {
             .Struct { fields, .. } => {
-                let unknown: JsonUnknownFields = if header.deny_unknown_fields { .Deny } else { .Allow }
+                let unknown = JsonUnknownFields.of(header)
                 let plan = json_plan_record(mut b, s, fields, s.target.id, .Some(s.target))?
-                json_refuse_deny_flatten(plan, target_info.name, unknown is .Deny)?
+                json_refuse_deny_flatten(plan, target_info.name, header.deny_unknown_fields)?
                 if unknown is .Deny {
                     json_schema_refuse_alias(plan)?
                 }
