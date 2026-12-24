@@ -1240,15 +1240,17 @@ test "flattens reversed quadratic and cubic curves symmetrically to zero ink" {
         assert ink_sum(out.view_of()) == square_ink
     }
 
-    // Cubic Wang threshold: at 1,500 upem, 10 ppem, x = [1, 1, 21, 41] gives |d0| * 7.5 =
-    // 1.0000000000000002 forward (2 steps) vs 1.0 reversed (1 step) without canonical order.
+    // Cubic Wang threshold: at 1,500 upem, 10 ppem, x = [38, 57, 96, 135] gives scaled =
+    // 1.0000000000000007 forward (ceil(sqrt(scaled)) = 2 steps) vs 1.0000000000000002 reversed
+    // (sqrt rounds to 1.0, so 1 step) without canonical order.
     let radii: [(f64, f64); 2] = [(0.0, 0.0), (0.11, 0.08)]
     for (rx, ry) in radii {
         reset_flatten_sink(mut rasterizer.sink, 10.0, 1500.0, 0)
-        OutlineSink.move_to(mut rasterizer.sink, 1.0, 0.0)
-        OutlineSink.cubic_to(mut rasterizer.sink, 1.0, -300.0, 21.0, -600.0, 41.0, -900.0)
+        OutlineSink.move_to(mut rasterizer.sink, 38.0, 0.0)
+        OutlineSink.cubic_to(mut rasterizer.sink, 57.0, -300.0, 96.0, -600.0, 135.0, -900.0)
         let forward_steps = rasterizer.sink.segment_count
-        OutlineSink.cubic_to(mut rasterizer.sink, 21.0, -600.0, 1.0, -300.0, 1.0, 0.0)
+        assert forward_steps == 2
+        OutlineSink.cubic_to(mut rasterizer.sink, 96.0, -600.0, 57.0, -300.0, 38.0, 0.0)
         assert rasterizer.sink.segment_count == forward_steps * 2
         out.clear()
         out.push_bytes(SENTINEL[0..5])
