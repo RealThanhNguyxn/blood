@@ -828,16 +828,25 @@ priv fn dot_trait_matches_outside(
                             let isig = nominal_sig_view(env, cand.slot, at)?
                             if isig.generics.len() == 0 {
                                 true
-                            } else if select_impl(env, mut s, trait_path, recv, at)? is .Some(matched) {
-                                try {
-                                    let _ = bound_evidence_depth(env, mut s, isig, matched.slot, args_subst(matched.args), .None, at, 0)?
-                                    true
-                                } catch {
-                                    blood.Rejected { .. } => false
-                                    err => fail err
-                                }
                             } else {
-                                false
+                                let mark = impl_proof_begin(mut s)
+                                defer { impl_proof_end(mut s, mark) }
+                                if select_impl_open(env, mut s, trait_path, [], recv, at, 0)? is .Some(matched) {
+                                    let .Impl { args: iargs, .. } = isig.node else { fail missing(at, .Malformed) }
+                                    if iargs.len() != 0 {
+                                        let resolved_args: Vec<blood.TyId> = [import_inst(env, mut s, isig.types, matched.slot, a, args_subst(matched.args), at)? for a in iargs]
+                                        impl_active_set_args(mut s, mark.active_len, move resolved_args)
+                                    }
+                                    try {
+                                        let _ = bound_evidence_depth(env, mut s, isig, matched.slot, args_subst(matched.args), .None, at, 1)?
+                                        true
+                                    } catch {
+                                        blood.Rejected => false
+                                        err => fail err
+                                    }
+                                } else {
+                                    false
+                                }
                             }
                         }
                     }
