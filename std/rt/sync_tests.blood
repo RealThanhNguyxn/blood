@@ -7349,7 +7349,7 @@ priv fn retakep_exit_now(code: i32) -> i32 needs { A17WaitUnwindChild } {
     code
 }
 
-/// Regression (#4562 P1): pure CPU-bound jobs held for `hold_ns` without blocking must keep their
+/// Pure CPU-bound jobs held for `hold_ns` without blocking must keep their
 /// runnable tokens and never overshoot `width + max(1, width / 2)` ([[pool_hog_lent_due]]) active
 /// detached carriers, and must leave [[pool_width]] unchanged.
 priv fn retakep_cpu_bound_child(width: u64, total: u64, hold_ns: u64) -> i32 needs { A17WaitUnwindChild } {
@@ -7479,7 +7479,7 @@ priv fn retakep_run_child(mode: i32) -> i32 needs { A17WaitUnwindChild } {
     }
 }
 
-test "PR #4562 P1: sustained CPU-bound jobs stay within hog loan while enter_blocking hands off P" {
+test "sustained CPU-bound jobs stay within hog loan while enter_blocking hands off P" {
     if std.os.target_os() >= 2 { return () }
     assert (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0
     for mode: i32 in [1i32, 2i32, 3i32] {

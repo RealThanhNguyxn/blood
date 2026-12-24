@@ -1489,8 +1489,9 @@ priv fn pool_width_nudge_narrow(page: u64) {
     }
 }
 
-/// How many pool threads run Blood code at once (its runnable tokens, clamped by live non-dead
-/// carrier slots), the caller's included, starting it on first use: `BLOOD_THREADS` when set to
+/// Target count of pool threads running Blood code at once (its runnable tokens, not a strict
+/// concurrency ceiling; clamped by live non-dead carrier slots and excluding temporary loans in
+/// `POOL_LENT_OFF`), the caller's included, starting it on first use: `BLOOD_THREADS` when set to
 /// a decimal in `1..=POOL_MAX_SLOTS` (clamped by live carrier slots, up to [[POOL_MAX_SLOTS]]
 /// (4096)), or otherwise (`0`, invalid, and `> POOL_MAX_SLOTS` are ignored and fall back to
 /// [[cpu_count]]) one per CPU this process may run on (narrowed by Linux cgroup v2 `cpu.max` when
@@ -3809,7 +3810,6 @@ priv fn pool_rescue_loop(page: u64) {
     let idle_probe_until: u64 = 0
     let next_lend_ns: u64 = 0;
     let sleep_lent: u64 = 0
-    let hog_lent: u64 = 0
     let gen_a: u64 = page + POOL_RESCUE_GEN_OFF;
     if std.os.target_os() != 3 {
         if rt_try_run(rt_job_parts_fn(|| -> () {
@@ -4002,27 +4002,18 @@ priv fn pool_rescue_loop(page: u64) {
             let target = pool_target_on(page)
             let want_preempt = queued && p_held != 0
             let overdue = pool_preempt_scan(page, now_ns, want_preempt)
+            let hog_lent: u64 = 0
             if p_held < target || target == 0 {
                 sleep_lent = 0
-                hog_lent = 0
             } else {
                 if (queued || sleep_lent != 0) && now_ns >= next_lend_ns {
                     next_lend_ns = add_sat_u64(now_ns, POOL_LEND_EVERY_NS)
-                    let starved = queued && p_held >= add_sat_u64(target, sleep_lent)
-                    let due_box = JobEnv {
-                        cell: sleep_lent,
-                        w1: page,
-                        w2: target,
-                        w3: if starved { 1 } else { 0 },
-                        w4: 0,
-                    }
+                    let prev_sleep = sleep_lent
+                    let starved = queued && p_held >= add_sat_u64(target, prev_sleep)
+                    let due_box = JobEnv { cell: prev_sleep, w1: 0, w2: 0, w3: 0, w4: 0 }
                     let due_a = job_env_addr(due_box)
                     if rt_try_run(rt_job_parts_fn({ =>
-                        let p = rt_load_u64(due_a, 8)
-                        let t = rt_load_u64(due_a, 16)
-                        let prev = rt_load_u64(due_a, 0)
-                        let st = rt_load_u64(due_a, 24) != 0
-                        rt_store_u64(due_a, 0, pool_lent_due(p, t, prev, st))
+                        rt_store_u64(due_a, 0, pool_lent_due(page, target, prev_sleep, starved))
                     })) != 0 {
                         unwind_recover_self_locks(page, pool_tid())
                     } else {
@@ -4030,9 +4021,9 @@ priv fn pool_rescue_loop(page: u64) {
                     }
                     let _ = std.u64.black_box(due_a)
                 }
-                // Suppress hog loans under high memory pressure: CPU hogs finish on their own,
-                // while extra OS carriers increase OOM risk. Keep `sleep_lent` for deadlock
-                // freedom on unannounced blocking calls.
+                // Suppress hog loans under high memory pressure (Linux PSI only today): CPU hogs
+                // finish on their own, while extra OS carriers increase OOM risk. Keep
+                // `sleep_lent` for deadlock freedom on unannounced blocking calls.
                 let hog_overdue = if queued && !mem_pressure && std.os.target_os() != 3 {
                     overdue
                 } else {

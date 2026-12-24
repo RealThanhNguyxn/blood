@@ -599,3 +599,99 @@ test "a queued probe runs while every slot spins on CPU and the loan returns" {
     if std.os.target_os() >= 2 { return }
     assert lent_in_child(lent_hog_probe_child)?
 }
+
+/// Saturates a fresh width-2 pool with `target + max(1, target / 2)` (3) unannounced raw pipe
+/// readers before queueing a writer, so the 2 ms hog loan alone (cap 1, limit 3) cannot unblock
+/// the writer. Exercises the 200 ms `sleep_lent` path inside `pool_rescue_loop` (including its
+/// `rt_try_run` firewall and `pool_lent_total` merge) regardless of host core count.
+priv fn lent_sleep_past_hog_child() -> bool {
+    if sync02_fresh_pool(2) != 2 { return true }
+    let page = pool_at(0)
+    if !pool_rescue_budget_ok(page) || shared_budget_room_on(page) < 4 { return true }
+    if !pool_ensure_first_worker_on(page) { return true }
+    let passed = std.sync.Atomic.new(false)
+    let pipe_res = provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let n = std.tasks.Tasks.width()
+        let hog_cap = std.num.max(1, n / 2)
+        let readers = n + hog_cap
+        if std.tasks.Tasks.carrier_limit() < readers + 2 {
+            passed.store(true, .Release)
+            std.Result<(), std.os.Errno>.Ok(())
+        } else {
+            try lent_with_pipe({ rx, tx =>
+                let owner = pool_tid()
+                let inlined = std.sync.Atomic.new(false)
+                let started = std.sync.Atomic.new(0u64)
+                let saw_det_p = std.sync.Atomic.new(0u64)
+                let wrote_ok = std.sync.Atomic.new(false)
+                let all_started = std.sync.WaitFlag.new()
+                defer all_started.close()
+                let writer_done = std.sync.WaitFlag.new()
+                defer writer_done.close()
+                let (ready, woke, io_ok, backoff, ran_inline) = scope {
+                    let waiters: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+                    for _ in 0..readers {
+                        let t = fork {
+                            if pool_tid() == owner {
+                                inlined.store(true, .Release)
+                                true
+                            } else {
+                                if started.fetch_add(1, .AcqRel) + 1 == readers {
+                                    all_started.notify_all()
+                                }
+                                lent_read(rx)
+                            }
+                        }
+                        waiters.push_linear(move t)
+                    }
+                    // Wait off-P until all 3 readers hold P (2 base + 1 hog loan, or sleep loan).
+                    let r = if inlined.load(.Acquire) {
+                        false
+                    } else {
+                        all_started.wait_timeout(2_500_000_000)
+                    }
+                    let writer = fork {
+                        if pool_tid() == owner { inlined.store(true, .Release) }
+                        // Count detached P holders (excluding slot 0) before unblocking readers:
+                        // unlike POOL_LENT_OFF (whose hog_lent part drops once the queue empties),
+                        // all 3 readers plus this writer stay >= 4, proving a loan > hog_cap.
+                        let m0 = std.rt.atomic_load_at<u64>(page + POOL_P_MASK_OFF, .SeqCst)
+                        saw_det_p.store(popcount(m0 & 0xFFFF_FFFF_FFFF_FFFE), .Release)
+                        let ok = lent_write(tx, readers)
+                        wrote_ok.store(ok, .Release)
+                        writer_done.notify_all()
+                        ok
+                    }
+                    // Snapshot before wait/join so owner-side stealing cannot mask a timeout.
+                    let inl = inlined.load(.Acquire)
+                    let w = if r && !inl { writer_done.wait_timeout(4_500_000_000) } else { false }
+                    let bo = std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, .Acquire)
+                        != 0
+                        || std.rt.atomic_load_at<u64>(page + POOL_RESCUE_RETRY_NS_OFF, .Acquire)
+                            != 0
+                    if !w || !wrote_ok.load(.Acquire) { let _ = lent_write(tx, readers) }
+                    let ok = true
+                    for t in move waiters {
+                        if !t.join_ok() { ok = false }
+                    }
+                    let wok = writer.join_ok()
+                    (r, w, ok && wok, bo, inl)
+                }
+                let ok = if ran_inline || (!woke && backoff) {
+                    true
+                } else {
+                    ready && woke && io_ok && saw_det_p.load(.Acquire) >= readers + 1
+                        && std.tasks.Tasks.width() == n && lent_all_back()
+                }
+                passed.store(ok, .Release)
+            })
+        }
+    }
+    pipe_res.is_ok() && passed.load(.Acquire)
+}
+
+@timeout(ms: 30000)
+test "a queued write runs via sleep loan when raw pipe readers fill target plus hog loan" {
+    if std.os.target_os() >= 2 { return }
+    assert lent_in_child(lent_sleep_past_hog_child)?
+}
