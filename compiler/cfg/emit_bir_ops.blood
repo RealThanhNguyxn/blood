@@ -477,7 +477,7 @@ priv fn type_lang_of(env: blood.Sigs, t: blood.Types, id: blood.TyId) -> str {
 
 /// Whether `rt_slice_mut_at` may lend a `[T]` of `id` `mut`: a concrete value laid out in place
 /// (never a borrow, fn, closure, `!`, or uninstantiated type parameter), and never a linear
-/// nominal or a composite (`Tuple`, `Array`, `Slice`, `Buf`, `Named.args`, `Struct` fields,
+/// nominal or a composite (`Tuple`, `Array`, `Slice`, `Buf`, non-phantom `Named.args`, `Struct` fields,
 /// `Enum` variant payloads, or `Refined` base) holding one or a non-placed type, so a cell never
 /// hands out a second `Fd`. Reuses `blood.check.sn_unique_placed` and additionally rejects any
 /// `TyNode.Param` reachable in the root type table (`owner == None`), since CFG emission runs on

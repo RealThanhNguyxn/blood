@@ -883,6 +883,33 @@ test "sn_unique_placed handles recursive nominals, cycles, and generic arg reuse
     }
 }
 
+test "sn_unique_placed skips phantom Named.args while checking used, cyclic, and stripped ones" {
+    let w = cc_resolve("namespace std.test_probe\nlinear struct Lin { fd: u64 }\n@derive(Copy) struct PtrLike<T> { addr: u64 }\n@derive(Copy) struct CfnLike<F> { addr: u64 }\n@derive(Copy) struct OuterPtr<T> { p: PtrLike<T> }\n@derive(Copy) struct Half<A, B> { a: A, p: PtrLike<B> }\nstruct Vtable { cb: CfnLike<fn(i64) -> i64>, raw: PtrLike<fn()> }\nstruct FreeNode<T> { next: PtrLike<FreeNode<T>> }\nstruct Swap<A, B> { a: A, next: buf<Swap<B, A>> }\nfn ok_cfn(addr: u64) -> [CfnLike<fn(i64) -> i64>] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_ptr_fn(addr: u64) -> [PtrLike<fn()>] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_ptr_view(addr: u64) -> [PtrLike<view u64>] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_ptr_lin(addr: u64) -> [PtrLike<Lin>] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_outer(addr: u64) -> [OuterPtr<fn()>] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_half(addr: u64) -> [Half<u64, fn()>] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_vt(addr: u64) -> [Vtable] = @intrinsic(\"rt_slice_mut_at\")\nfn ok_free(addr: u64) -> [FreeNode<fn()>] = @intrinsic(\"rt_slice_mut_at\")\nfn bad_half_fn(addr: u64) -> [Half<fn(), u64>] = @intrinsic(\"rt_slice_mut_at\")\nfn bad_half_lin(addr: u64) -> [Half<Lin, u64>] = @intrinsic(\"rt_slice_mut_at\")\nfn bad_swap(addr: u64) -> [Swap<u64, Lin>] = @intrinsic(\"rt_slice_mut_at\")\n")?
+    for i in 8..16 {
+        assert sn_refusal_in(w.drafts[i].def, cc_env_of(w.drafts[i].def, w.defs)?) is .None
+    }
+    for i in 16..19 {
+        assert sn_refusal_in(w.drafts[i].def, cc_env_of(w.drafts[i].def, w.defs)?) is .Some(msg) && msg.contains("\"rt_slice_mut_at\") returns")
+    }
+    // Stripped cached shells fail closed (check every arg even when `fields` is empty).
+    let env = blood.Sigs.empty()
+    let r_lin = blood.Sigs.push_instance(mut env, fx_hash(530), fx_sig([], blood.SigNode.Struct { origin: blood.NominalOrigin { a: 44, b: 0 }, fields: [], ownership: blood.DeclOwnership.Linear }), [])
+    let r_sh = blood.Sigs.push_instance(mut env, fx_hash(531), blood.Sig {
+        hash: blood.Hash { a: 0, b: 0, c: 0, d: 0 },
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: blood.Types { nodes: [] },
+        node: blood.SigNode.Struct { origin: blood.NominalOrigin { a: 44, b: 1 }, fields: [], ownership: blood.DeclOwnership.Affine },
+    }, [])
+    while env.shells.len() < r_sh.to_u64() { env.shells.push(.None) }
+    env.shells.push(.Some(blood.ShellValue { flags: blood.SHELL_NOT_IMPLICIT, packet: 5 }))
+    env.slot = [r_lin, r_sh]
+    let types = blood.Types { nodes: [
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [1] }, args: [blood.Ordinal.of(0)] },
+    ] }
+    assert !sn_unique_placed(env, types, blood.Ordinal.of(1))
+}
+
 test "bodiless op sig_of leaves unwritten from empty and enforces written from" {
     // Unwritten `from` elision (Rules 2 & 4) runs in `blood.own.effective_op_from` during access,
     // not during signature signing where masked dependency rows hide nominal fields.

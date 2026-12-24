@@ -11,6 +11,7 @@ pub extern service PtrProbe {
 /// C's own `void **` out-parameter: the shape `NSError **` and `NSRangePointer` take.
 pub extern service HeapProbe {
     fn alloc(mut out: Option<std.ffi.Ptr<u8>>, align: std.ffi.CSize, size: std.ffi.CSize) -> i32 = "posix_memalign";
+    fn alloc_zero(nmemb: std.ffi.CSize, size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "calloc";
     fn release(p: std.ffi.Ptr<u8>) = "free";
 }
 
@@ -103,5 +104,713 @@ test "Ptr.byte_add and MutPtr.byte_add advance by raw bytes including on zero-si
         assert u.byte_add(7u64).raw() == 4103u64
         let mu = std.ffi.MutPtr.from_raw<()>(4096u64)
         assert mu.byte_add(7u64).raw() == 4103u64
+    }
+}
+
+@interior_mut
+priv struct PtrTestPin<T> { priv value: T }
+
+priv fn test_pin_addr<T>(slot: PtrTestPin<T>) -> u64 = @intrinsic("atomic_addr")
+priv fn test_slice_addr<T>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr")
+
+@repr(C)
+priv struct PtrTestState {
+    priv first: std.sync.Atomic<u64>,
+    priv second: std.sync.Atomic<u64>,
+    priv counter: u64,
+    priv payload: [u64; 16],
+}
+
+priv struct PtrTestOwned {
+    priv tag: u64,
+    priv bytes: Vec<u8>,
+}
+
+@repr(C)
+@align(4096)
+priv struct PtrTestPage {
+    priv bytes: [u8; 4096],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct PtrTestPod {
+    priv a: u8,
+    priv b: u64,
+    priv c: u16,
+}
+
+@derive(Copy)
+@align(32)
+priv struct PtrTestAligned32 {
+    priv head: u64,
+    priv tail: [u8; 24],
+}
+
+@derive(Copy)
+@align(64)
+priv struct PtrTestAligned64 {
+    priv head: u64,
+    priv tail: [u8; 56],
+}
+
+@derive(Copy)
+priv struct PtrTestZst {}
+
+@derive(Copy)
+@align(64)
+priv struct PtrTestAlignedZst {}
+
+@derive(Copy)
+priv enum PtrTestOne { Only }
+
+priv struct PtrTestChunk {
+    priv bytes: [u8; 65536],
+}
+
+@repr(C)
+priv struct PtrTestFlat {
+    priv head: u64,
+    priv words: [u64; 40],
+    priv tail: u64,
+}
+
+@repr(C)
+priv struct PtrTestHuge {
+    priv head: u64,
+    priv pad: [u8; 67_108_864],
+    priv tail: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct PtrTestVtable {
+    priv callback: std.ffi.CFn<fn(i64) -> i64>,
+    priv raw_fn: std.ffi.Ptr<fn()>,
+    priv tag: u64,
+}
+
+@derive(Copy)
+priv struct PtrTestWrap<T> { priv inner: std.ffi.Ptr<T> }
+
+@derive(Copy)
+priv struct PtrTestErrorA { priv code: u64 }
+
+@derive(Copy)
+priv struct PtrTestErrorB { priv tag: u8 }
+
+priv linear struct PtrTestTicket { priv id: u64 }
+
+priv fn consume_ticket(move t: PtrTestTicket) -> u64 { let PtrTestTicket { id } = move t; id }
+
+@budget(max_heap_allocs: 0)
+priv fn verify_inplace_zero_alloc(raw_a: u64, raw_b: u64) -> (u64, u64, u64) needs { std.Unsafe } {
+    let pa = std.ffi.MutPtr.from_raw<PtrTestState>(raw_a)
+    let pb = std.ffi.MutPtr.from_raw<PtrTestState>(raw_b)
+    let (addr0, addr1) = pa.with_mut { mut s =>
+        let a0 = std.rt.atomic_addr(s.first)
+        let a1 = std.rt.atomic_addr(s.second)
+        let _ = s.first.fetch_add(10, .AcqRel)
+        let _ = s.second.swap(77, .AcqRel)
+        s.counter = s.counter + 3
+        s.payload[15] = 0xCAFE_BABE
+        (a0, a1)
+    }
+    let nested_sum = pa.with_mut { mut a =>
+        pb.with_mut { mut b =>
+            b.counter = a.counter + 5
+            a.counter + b.counter
+        }
+    }
+    let read_addr = std.ffi.Ptr.as_const(pa).with_ref { s =>
+        assert s.first.load(.Acquire) == 11
+        assert s.second.load(.Acquire) == 77
+        assert s.counter == 10 && s.payload[15] == 0xCAFE_BABE
+        std.rt.atomic_addr(s.first)
+    }
+    assert read_addr == raw_a
+    (addr0, addr1, nested_sum)
+}
+
+test "with_mut and with_ref mutate non-Copy structs in place with zero heap allocations and exact address identity" {
+    let pin_a = PtrTestPin {
+        value: PtrTestState {
+            first: std.sync.Atomic.new(1),
+            second: std.sync.Atomic.new(2),
+            counter: 7,
+            payload: [0; 16],
+        },
+    }
+    let pin_b = PtrTestPin {
+        value: PtrTestState {
+            first: std.sync.Atomic.new(0),
+            second: std.sync.Atomic.new(0),
+            counter: 0,
+            payload: [0; 16],
+        },
+    }
+    let raw_a = test_pin_addr(pin_a)
+    let raw_b = test_pin_addr(pin_b)
+    provide { std.Unsafe } {
+        let allocs_before = std.perf.heap_allocs()
+        let (addr0, addr1, nested_sum) = verify_inplace_zero_alloc(raw_a, raw_b)
+        assert std.perf.heap_allocs() == allocs_before
+        assert addr0 == raw_a && addr1 == raw_a + 8 && nested_sum == 25
+        assert std.rt.atomic_load_at<u64>(raw_a, .Acquire) == 11
+        assert std.rt.atomic_load_at<u64>(raw_a + 8, .Acquire) == 77
+        let bare = std.ffi.Ptr.from_raw<std.sync.Atomic<u64>>(raw_a)
+        assert bare.with_ref { a => a.fetch_add(1, .AcqRel) } == 11
+        assert std.rt.atomic_load_at<u64>(raw_a, .Acquire) == 12
+        // Mutating a heap-owning non-Copy struct in place leaves the new contents intact without double-drop.
+        let v = Vec.with_capacity<u8>(8)
+        v.push(1)
+        let owned_pin = PtrTestPin { value: PtrTestOwned { tag: 9, bytes: move v } }
+        let po = std.ffi.MutPtr.from_raw<PtrTestOwned>(test_pin_addr(owned_pin))
+        let tick = po.with_mut { mut o =>
+            o.tag = 42
+            o.bytes.push(2)
+            o.bytes.push(3)
+            PtrTestTicket { id: o.bytes.len() }
+        }
+        assert consume_ticket(move tick) == 3
+        let check_ok = std.ffi.Ptr.as_const(po).with_ref { o => o.tag == 42 && o.bytes.len() == 3 && o.bytes[2] == 3 }
+        assert check_ok
+        // Returning Result and direct `fails E` forwarding with outer captures on `with_mut` and `with_ref`.
+        let res: Result<u64, PtrTestErrorA> = po.with_mut { (mut o: PtrTestOwned) -> Result<u64, PtrTestErrorA> =>
+            o.tag = 99
+            .Err(PtrTestErrorA { code: 13 })
+        }
+        assert res is .Err(PtrTestErrorA { code: 13 })
+        assert std.ffi.Ptr.as_const(po).with_ref { o => o.tag } == 99
+        let seen_tag: u64 = 0
+        let expected_tag: u64 = 99
+        let fail_ref: u64 = try {
+            std.ffi.Ptr.as_const(po).with_ref { o =>
+                seen_tag += o.tag
+                if o.tag == expected_tag { fail PtrTestErrorA { code: seen_tag } }
+                0u64
+            }?
+        } catch { PtrTestErrorA { code } => code }
+        assert fail_ref == 99 && seen_tag == 99
+        let fail_mut: u64 = try {
+            po.with_mut { mut o =>
+                o.tag = 105
+                seen_tag += 1
+                if o.tag > expected_tag { fail PtrTestErrorB { tag: 44 } }
+                0u64
+            }?
+        } catch { PtrTestErrorB { tag } => tag.to_u64() }
+        assert fail_mut == 44 && seen_tag == 100 && std.ffi.Ptr.as_const(po).with_ref { o => o.tag } == 105
+        let _ = owned_pin.value.tag
+    }
+    let _ = pin_a.value.counter
+    let _ = pin_b.value.counter
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_slices_zero_alloc(raw: u64) -> u64 needs { std.Unsafe } {
+    let pm = std.ffi.MutPtr.from_raw<u64>(raw)
+    let pr = std.ffi.Ptr.as_const(pm)
+    pm.with_slice_mut(4) { mut s =>
+        assert s.len() == 4 && test_slice_addr(s) == raw
+        for i in 0..4 { s[i] = (i + 1) * 10 }
+    }
+    pr.with_slice(4) { s =>
+        assert test_slice_addr(s) == raw
+        s[0] + s[1] + s[2] + s[3]
+    }
+}
+
+test "with_slice and with_slice_mut handle aligned empty slices, ZSTs, captures, failures, linear returns, and vtables" {
+    let buf_pin = PtrTestPin { value: [0u64; 4] }
+    let raw = test_pin_addr(buf_pin)
+    provide { std.Unsafe } {
+        assert verify_slices_zero_alloc(raw) == 100
+        // Empty slices require a non-null pointer (need not be aligned) and yield an aligned sentinel.
+        let page_align = std.mem.align_of<PtrTestPage>()
+        assert page_align == 4096
+        std.ffi.Ptr.from_raw<PtrTestPage>(1).with_slice(0) { s =>
+            let addr = test_slice_addr(s)
+            assert s.len() == 0 && addr != 0 && (addr & (page_align - 1)) == 0
+        }
+        std.ffi.MutPtr.from_raw<PtrTestPage>(1).with_slice_mut(0) { mut s =>
+            let addr = test_slice_addr(s)
+            assert s.len() == 0 && addr != 0 && (addr & (page_align - 1)) == 0
+        }
+        // ZST slices near the top of the target address space do not overflow byte length.
+        let max_addr = if std.os.target() is .Wasm { std.u32.MAX_U64 } else { std.u64.MAX }
+        let top_zst = max_addr - 63
+        assert std.ffi.Ptr.from_raw<PtrTestAlignedZst>(top_zst).with_slice(1024) { s => s.len() } == 1024
+        assert std.ffi.MutPtr.from_raw<PtrTestAlignedZst>(top_zst).with_mut { mut _z => 7u64 } == 7
+        // Capturing outer scalars (read + mutate) with `fails E` forwarding, multi-error rows, and nested borrows.
+        let pm = std.ffi.MutPtr.from_raw<u64>(raw)
+        let pr = std.ffi.Ptr.as_const(pm)
+        let hits: u64 = 0
+        let threshold: u64 = 30
+        let err1: u64 = try {
+            pm.with_slice_mut(4) { mut s =>
+                hits += 1
+                s[1] = 123
+                if s[2] == threshold { fail PtrTestErrorA { code: 55 + hits } }
+                0u64
+            }?
+        } catch { PtrTestErrorA { code } => code }
+        assert err1 == 56 && hits == 1 && pr.read_at(1) == 123
+        let err2: u64 = try {
+            pm.with_slice_mut(4) { mut s =>
+                hits += 2
+                if s[0] == 10 { fail PtrTestErrorB { tag: 88 } }
+                fail PtrTestErrorA { code: hits }
+            }?
+        } catch {
+            PtrTestErrorA { code } => code,
+            PtrTestErrorB { tag } => tag.to_u64(),
+        }
+        assert err2 == 88 && hits == 3
+        let err3: u64 = try {
+            pr.with_slice(4) { s =>
+                hits += 4
+                if s[2] == threshold { fail PtrTestErrorA { code: 66 + hits } }
+                s[2]
+            }?
+        } catch { PtrTestErrorA { code } => code }
+        assert err3 == 73 && hits == 7
+        // Nested fallible mutable slices on disjoint elements.
+        let p0 = std.ffi.MutPtr.from_raw<u64>(raw)
+        let p3 = std.ffi.MutPtr.from_raw<u64>(raw + 24)
+        let nested_ok: u64 = try {
+            p0.with_slice_mut(1) { mut a =>
+                p3.with_slice_mut(1) { mut b =>
+                    hits += 1
+                    if a[0] == 0 { fail PtrTestErrorA { code: 0 } }
+                    a[0] + b[0]
+                }?
+            }?
+        } catch { PtrTestErrorA { code } => code }
+        assert nested_ok == 50 && hits == 8
+        // Infallible calls omit `?`, and linear return types (`R: ?Discard`) work on all four helpers.
+        let t_ro = pr.with_slice(1) { s => PtrTestTicket { id: s[0] + 1 } }
+        let t_rw = pm.with_slice_mut(1) { mut s => PtrTestTicket { id: s[0] + 2 } }
+        let t_ref = pr.with_ref { v => PtrTestTicket { id: v + 3 } }
+        let t_mut = pm.with_mut { mut v => PtrTestTicket { id: v + 4 } }
+        assert consume_ticket(move t_ro) + consume_ticket(move t_rw) + consume_ticket(move t_ref) + consume_ticket(move t_mut) == 50
+        // Capturing + failing closures on `@interior_mut` structs containing `Atomic` fields.
+        let apin = PtrTestPin {
+            value: PtrTestState {
+                first: std.sync.Atomic.new(4),
+                second: std.sync.Atomic.new(0),
+                counter: 0,
+                payload: [0; 16],
+            },
+        }
+        let ap = std.ffi.MutPtr.from_raw<PtrTestState>(test_pin_addr(apin))
+        let apr = std.ffi.Ptr.as_const(ap)
+        let atom_delta: u64 = 2
+        let av: u64 = try {
+            ap.with_slice_mut(1) { mut s =>
+                hits += 1
+                let prev = s[0].first.fetch_add(atom_delta, .AcqRel)
+                if prev == 999 { fail PtrTestErrorA { code: hits } }
+                prev
+            }?
+        } catch { PtrTestErrorA { code } => code }
+        let av2: u64 = try {
+            apr.with_slice(1) { s =>
+                hits += 1
+                let cur = s[0].first.load(.Acquire)
+                if cur == 6 { fail PtrTestErrorA { code: cur + hits } }
+                cur
+            }?
+        } catch { PtrTestErrorA { code } => code }
+        assert av == 4 && av2 == 16 && hits == 10
+        let _ = apin.value.counter
+        // `@repr(C)` vtables and wrappers with phantom callable type arguments work in both read and mutable helpers.
+        let vpin = PtrTestPin {
+            value: PtrTestVtable {
+                callback: std.ffi.CFn<fn(i64) -> i64>.null(),
+                raw_fn: std.ffi.Ptr<fn()>.null(),
+                tag: 1,
+            },
+        }
+        let vp = std.ffi.MutPtr.from_raw<PtrTestVtable>(test_pin_addr(vpin))
+        let vpr = std.ffi.Ptr.as_const(vp)
+        vp.with_mut { mut vt => vt.tag = 7 }
+        assert vpr.with_ref { vt => vt.tag == 7 && vt.callback.raw() == 0 && vt.raw_fn.raw() == 0 }
+        vp.with_slice_mut(1) { mut s => s[0].tag = 9 }
+        assert vpr.with_slice(1) { s => s[0].tag } == 9
+        let wpin = PtrTestPin { value: PtrTestWrap<fn()> { inner: std.ffi.Ptr<fn()>.null() } }
+        let wp = std.ffi.MutPtr.from_raw<PtrTestWrap<fn()>>(test_pin_addr(wpin))
+        assert wp.with_mut { mut w => w.inner.raw() } == 0
+        let _ = (vpin.value.tag, wpin.value.inner.raw())
+    }
+    let _ = buf_pin.value[0]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_unaligned_zero_alloc(raw: u64) needs { std.Unsafe } {
+    for off in 0..16 {
+        let m64 = std.ffi.MutPtr.from_raw<u64>(raw).byte_add(off + 1)
+        let guard_lo = std.ffi.Ptr.from_raw<u8>(raw).byte_add(off)
+        let guard_hi = std.ffi.Ptr.from_raw<u8>(raw).byte_add(off + 9)
+        std.ffi.MutPtr.from_raw<u8>(guard_lo.raw()).write(0xA5)
+        std.ffi.MutPtr.from_raw<u8>(guard_hi.raw()).write(0x5A)
+        let val64 = 0x0123_4567_89AB_CDEF ^ (off * 0x1111)
+        m64.write_unaligned(val64)
+        assert m64.read_unaligned() == val64
+        assert std.ffi.Ptr.as_const(m64).read_unaligned() == val64
+        assert guard_lo.read() == 0xA5 && guard_hi.read() == 0x5A
+        let m16 = std.ffi.MutPtr.from_raw<u16>(raw).byte_add(off)
+        m16.write_unaligned(0xBEEF)
+        assert m16.read_unaligned() == 0xBEEF
+        let m32 = std.ffi.MutPtr.from_raw<i32>(raw).byte_add(off)
+        m32.write_unaligned(-0x1234_5678)
+        assert m32.read_unaligned() == -0x1234_5678
+        let mb = std.ffi.MutPtr.from_raw<bool>(raw).byte_add(off)
+        mb.write_unaligned(off % 2 == 1)
+        assert mb.read_unaligned() == (off % 2 == 1)
+        let mp = std.ffi.MutPtr.from_raw<PtrTestPod>(raw).byte_add(off)
+        mp.write_unaligned(PtrTestPod { a: 0x7E, b: 0xDEAD_BEEF_1234_5678, c: 0x4321 })
+        let got_p = std.ffi.Ptr.as_const(mp).read_unaligned()
+        assert got_p.a == 0x7E && got_p.b == 0xDEAD_BEEF_1234_5678 && got_p.c == 0x4321
+        let mo = std.ffi.MutPtr.from_raw<Option<std.ffi.Ptr<u8>>>(raw).byte_add(off)
+        mo.write_unaligned(.Some(guard_hi))
+        assert mo.read_unaligned() is .Some(gp) && gp.raw() == guard_hi.raw()
+        mo.write_unaligned(.None)
+        assert mo.read_unaligned() is .None
+        let mob = std.ffi.MutPtr.from_raw<Option<bool>>(raw).byte_add(off)
+        mob.write_unaligned(.Some(true))
+        assert mob.read_unaligned() is .Some(true)
+        mob.write_unaligned(.None)
+        assert mob.read_unaligned() is .None
+        let mou = std.ffi.MutPtr.from_raw<Option<u64>>(raw).byte_add(off)
+        mou.write_unaligned(.Some(987_654))
+        assert mou.read_unaligned() is .Some(987_654)
+    }
+    // Over-aligned structs (32-byte and 64-byte), float, and 16-byte SIMD vector at odd byte offsets.
+    let ma32 = std.ffi.MutPtr.from_raw<PtrTestAligned32>(raw).byte_add(1)
+    ma32.write_unaligned(PtrTestAligned32 { head: 0x55AA_55AA, tail: [0x33; 24] })
+    let got32 = std.ffi.Ptr.as_const(ma32).read_unaligned()
+    assert got32.head == 0x55AA_55AA && got32.tail[23] == 0x33
+    let ma64 = std.ffi.MutPtr.from_raw<PtrTestAligned64>(raw).byte_add(1)
+    ma64.write_unaligned(PtrTestAligned64 { head: 0x77BB_77BB, tail: [0x2C; 56] })
+    let got64 = std.ffi.Ptr.as_const(ma64).read_unaligned()
+    assert got64.head == 0x77BB_77BB && got64.tail[55] == 0x2C
+    let mf = std.ffi.MutPtr.from_raw<f64>(raw).byte_add(3)
+    mf.write_unaligned(-3.25)
+    assert std.ffi.Ptr.as_const(mf).read_unaligned() == -3.25
+    let mv = std.ffi.MutPtr.from_raw<simd<u8, 16>>(raw).byte_add(1)
+    mv.write_unaligned(std.simd.u8x16.splat(0x6B))
+    let gotv = std.ffi.Ptr.as_const(mv).read_unaligned()
+    assert std.simd.u8x16.to_array(gotv)[15] == 0x6B
+    // Zero-sized types at odd non-null address (never dereferenced when size_of == 0).
+    let z_addr = if std.mem.size_of<()>() == 0 { 1 } else { raw + 1 }
+    std.ffi.MutPtr.from_raw<()>(z_addr).write_unaligned(())
+    let _ = std.ffi.Ptr.from_raw<()>(z_addr).read_unaligned()
+    assert std.mem.size_of<PtrTestZst>() == 0 && std.mem.size_of<PtrTestAlignedZst>() == 0
+    std.ffi.MutPtr.from_raw<PtrTestZst>(1).write_unaligned(PtrTestZst {})
+    let _ = std.ffi.Ptr.from_raw<PtrTestZst>(1).read_unaligned()
+    std.ffi.MutPtr.from_raw<PtrTestAlignedZst>(1).write_unaligned(PtrTestAlignedZst {})
+    let _ = std.ffi.Ptr.from_raw<PtrTestAlignedZst>(1).read_unaligned()
+    let one_addr = if std.mem.size_of<PtrTestOne>() == 0 { 1 } else { raw + 1 }
+    std.ffi.MutPtr.from_raw<PtrTestOne>(one_addr).write_unaligned(.Only)
+    let _ = std.ffi.Ptr.from_raw<PtrTestOne>(one_addr).read_unaligned()
+}
+
+test "read_unaligned and write_unaligned handle all offsets, enums, over-aligned structs, and ZSTs with zero allocs" {
+    let pin = PtrTestPin { value: [0u8; 128] }
+    provide { std.Unsafe } {
+        verify_unaligned_zero_alloc(test_pin_addr(pin))
+    }
+    let _ = pin.value[0]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_copy_zero_alloc(raw: u64) needs { std.Unsafe } {
+    let base = std.ffi.MutPtr.from_raw<u8>(raw)
+    for i in 0..64 { base.write_at(i, (i + 1).to_u8()) }
+    // Adjacent forward: [1..17) -> [17..33) (odd byte offsets, u64 stride).
+    let s1 = std.ffi.Ptr.from_raw<u64>(raw + 1)
+    let d1 = std.ffi.MutPtr.from_raw<u64>(raw + 17)
+    std.ffi.copy_nonoverlapping(s1, d1, 2)
+    assert base.read_at(0) == 1 && base.read_at(33) == 34
+    for i in 0..16 { assert base.read_at(17 + i) == (i + 2).to_u8() }
+    // Adjacent backward: [17..33) -> [1..17) after modifying [17..33).
+    for i in 0..16 { base.write_at(17 + i, (0x80 + i).to_u8()) }
+    std.ffi.copy_nonoverlapping(std.ffi.Ptr.as_const(d1), std.ffi.MutPtr.from_raw<u64>(raw + 1), 2)
+    for i in 0..16 { assert base.read_at(1 + i) == (0x80 + i).to_u8() }
+    // Zero count and ZST with equal non-null pointers are no-ops.
+    std.ffi.copy_nonoverlapping(s1, std.ffi.MutPtr.from_raw<u64>(raw + 1), 0)
+    std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<PtrTestZst>(raw + 1), std.ffi.MutPtr.from_raw<PtrTestZst>(raw + 1), std.u64.MAX)
+}
+
+test "copy_nonoverlapping handles disjoint, adjacent, unaligned, zero-count, and ZST copies with zero allocs" {
+    let pin = PtrTestPin { value: [0u8; 64] }
+    provide { std.Unsafe } {
+        verify_copy_zero_alloc(test_pin_addr(pin))
+    }
+    let _ = pin.value[0]
+}
+
+test "scoped pointer ops, unaligned ops, and copy_nonoverlapping trap on null, misalignment, overflow, wrap, and overlap" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let pin = PtrTestPin { value: [0u64; 8] }
+    let base = test_pin_addr(pin)
+    let jitter = std.perf.now_ns() >> 63
+    let zero = jitter
+    let max_u64 = std.u64.MAX - jitter
+    // Target-limit helpers accept the wasm32 boundary itself.
+    assert check_span_end_for(std.u32.MAX_U64 - 63, 0, std.u32.MAX_U64) == std.u32.MAX_U64 - 63
+    assert check_span_end_for(std.u32.MAX_U64, 0, std.u32.MAX_U64) == std.u32.MAX_U64
+    assert checked_byte_len_for(std.i32.MAX.to_u64(), 1, std.i32.MAX.to_u64()) == std.i32.MAX.to_u64()
+    provide { std.os.Libc, std.test.TrapChild, std.Unsafe } {
+        // Null traps everywhere, including zero-length ranges and ZSTs.
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(zero).with_slice(0) { s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(zero).with_slice(1) { s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.MutPtr.from_raw<u64>(zero).with_slice_mut(0) { mut s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.MutPtr.from_raw<u64>(zero).with_slice_mut(1) { mut s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(zero).with_ref { v => v } }
+        std.test.expect_trap { => let _ = std.ffi.MutPtr.from_raw<u64>(zero).with_mut { mut v => v } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<PtrTestZst>(zero).with_ref { _z => 0u64 } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(zero).read_unaligned() }
+        std.test.expect_trap { => let _ = std.ffi.MutPtr.from_raw<u64>(zero).read_unaligned() }
+        std.test.expect_trap { => std.ffi.MutPtr.from_raw<u64>(zero).write_unaligned(1) }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<PtrTestZst>(zero).read_unaligned() }
+        std.test.expect_trap { => std.ffi.MutPtr.from_raw<PtrTestZst>(zero).write_unaligned(PtrTestZst {}) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(zero), std.ffi.MutPtr.from_raw<u64>(base), 0) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(zero), 0) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<PtrTestZst>(zero), std.ffi.MutPtr.from_raw<PtrTestZst>(base), 1) }
+        // Misalignment traps on non-empty scoped borrows.
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(base + 1).with_slice(1) { s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.MutPtr.from_raw<u64>(base + 4).with_mut { mut v => v } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<PtrTestAlignedZst>(65).with_ref { _z => 0u64 } }
+        // Slice cap, byte-length overflow, signed pointer-width ceiling, and address wraparound traps.
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u8>(base).with_slice(std.rt.BUF_CAP_LIMIT) { s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<PtrTestChunk>(base).with_slice(1 << 47) { s => s.len() } }
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(max_u64 - 7).with_ref { v => v } }
+        std.test.expect_trap { => let _ = check_span_end_for(std.u32.MAX_U64 + 1 + zero, 0, std.u32.MAX_U64) }
+        std.test.expect_trap { => let _ = check_span_end_for(std.u32.MAX_U64 - 3 + zero, 4, std.u32.MAX_U64) }
+        std.test.expect_trap { => let _ = checked_byte_len_for(std.i32.MAX.to_u64() + 1 + zero, 1, std.i32.MAX.to_u64()) }
+        std.test.expect_trap { => let _ = checked_byte_len_for(std.i64.MAX.to_u64() + 1 + zero, 1, std.i64.MAX.to_u64()) }
+        // Unaligned wraparound traps.
+        std.test.expect_trap { => let _ = std.ffi.Ptr.from_raw<u64>(max_u64 - 7).read_unaligned() }
+        std.test.expect_trap { => std.ffi.MutPtr.from_raw<u64>(max_u64 - 7).write_unaligned(1) }
+        // copy_nonoverlapping overflow, wraparound, and overlap traps.
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(base + 32), 1 << 61) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(base + 32), 1 << 60) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(max_u64 - 7), std.ffi.MutPtr.from_raw<u64>(base), 1) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(max_u64 - 7), 1) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(base), 1) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(base + 1), 2) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base + 1), std.ffi.MutPtr.from_raw<u64>(base), 2) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base), std.ffi.MutPtr.from_raw<u64>(base + 15), 2) }
+        std.test.expect_trap { => std.ffi.copy_nonoverlapping(std.ffi.Ptr.from_raw<u64>(base + 15), std.ffi.MutPtr.from_raw<u64>(base), 2) }
+    }
+    let _ = pin.value[0]
+}
+
+priv fn assert_diag_refused(out: str, def_name: str, code: str) {
+    let tag_check = "(${def_name})"
+    let tag_access = ":${def_name})"
+    let matched = for line in out.lines() {
+        if line.contains(code) && (line.contains(tag_check) || line.contains(tag_access)) { break true }
+    } else { false }
+    assert matched
+}
+
+test "std.Unsafe sandbox, borrow escape ceilings, immutability, type bounds, and user-package run are enforced" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
+        assert compiler.len() > 0
+        let std_root = std.tasks.find_std_root()?
+        let root = std.os.temp_dir("/tmp", "blood_ptr_sandbox")?
+        defer { let _ = try std.os.remove_all(root) }
+        let ws = "$root/ws"
+        let db = "$root/st"
+        std.tasks.copy_std_sources(std_root, "$ws/std")?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\", \"ffi_ok\", \"ffi_neg\", \"pure_pkg\"] }\n"))?
+        std.sys.Fs.make_dir_all("$ws/ffi_ok")?
+        std.sys.Fs.make_dir_all("$ws/ffi_neg")?
+        std.sys.Fs.make_dir_all("$ws/pure_pkg")?
+        std.sys.Fs.write("$ws/ffi_ok/package.blood", std.bytes.of_str("Package { name: \"ffi_ok\", src: \".\", ffi: Ffi { symbols: [\"calloc\", \"free\"] } }\n"))?
+        std.sys.Fs.write("$ws/ffi_neg/package.blood", std.bytes.of_str("Package { name: \"ffi_neg\", src: \".\", ffi: Ffi {} }\n"))?
+        std.sys.Fs.write("$ws/pure_pkg/package.blood", std.bytes.of_str("Package { name: \"pure_pkg\", src: \".\" }\n"))?
+        let ok_src = ""
+        ok_src.push("namespace ffi_ok\n")
+        ok_src.push("@derive(Copy)\npub struct Boom { pub code: u64 }\n")
+        ok_src.push("@derive(Copy)\npub struct Empty {}\n")
+        ok_src.push("@repr(C)\npub struct Vtable { pub cb: std.ffi.CFn<fn(i64) -> i64>, pub raw: std.ffi.Ptr<fn()>, pub tag: u64 }\n")
+        ok_src.push("extern service Heap {\n    fn calloc(n: std.ffi.CSize, sz: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = \"calloc\"\n    fn free(p: std.ffi.Ptr<u8>) = \"free\"\n}\n")
+        ok_src.push("pub fn main() -> u8 {\n    provide { Heap } {\n        let .Some(mem) = Heap.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(128)) else { return 1 }\n        defer Heap.free(std.ffi.Ptr.as_const(mem))\n        provide { std.Unsafe } {\n            let pm = std.ffi.MutPtr.from_raw<u64>(mem.raw())\n            let pr = std.ffi.Ptr.as_const(pm)\n            let acc: u64 = 0\n            pm.with_slice_mut(2) { mut s => s[0] = 10; s[1] = 20; acc += 1 }\n            let limit: u64 = 15\n            let hit: u64 = try {\n                pm.with_slice_mut(2) { mut s => acc += 2; s[0] = 30; if s[0] > limit { fail Boom { code: acc } }; 0u64 }?\n            } catch { Boom { code } => code }\n            let total = pr.with_slice(2) { s => s[0] + s[1] }\n            if hit != 3 || acc != 3 || total != 50 { return 2 }\n            pm.with_mut { mut v => v += 5; acc += 4 }\n            let cur = pr.with_ref { v => v }\n            if acc != 7 || cur != 35 { return 3 }\n            let u = std.ffi.MutPtr.from_raw<u64>(mem.raw()).byte_add(17)\n            u.write_unaligned(0x1234_5678)\n            if std.ffi.Ptr.as_const(u).read_unaligned() != 0x1234_5678 { return 4 }\n            let d = std.ffi.MutPtr.from_raw<u64>(mem.raw()).byte_add(33)\n            std.ffi.copy_nonoverlapping(std.ffi.Ptr.as_const(u), d, 1)\n            if d.read_unaligned() != 0x1234_5678 { return 5 }\n            let vp = std.ffi.MutPtr.from_raw<Vtable>(mem.raw() + 64)\n            vp.with_mut { mut vt => vt.tag = 9 }\n            let vtag = std.ffi.Ptr.as_const(vp).with_ref { vt => vt.tag }\n            if vtag != 9 { return 6 }\n        }\n    }\n    0\n}\n")
+        std.sys.Fs.write("$ws/ffi_ok/main.blood", std.bytes.of_str(ok_src))?
+        std.sys.Fs.write("$ws/ffi_ok/vm_tests.blood", std.bytes.of_str("namespace ffi_ok\ntest \"zst read_unaligned fails closed in vm\" {\n    provide { std.Unsafe } { let _ = std.ffi.Ptr.from_raw<Empty>(1).read_unaligned() }\n}\n"))?
+        let pure_src = "namespace pure_pkg\npub fn a(p: std.ffi.MutPtr<u64>) -> u64 needs { std.Unsafe } { p.with_mut { mut v => v } }\npub fn b(p: std.ffi.Ptr<u64>) -> u64 { p.read_unaligned() }\npub fn c(s: std.ffi.Ptr<u64>, d: std.ffi.MutPtr<u64>) { std.ffi.copy_nonoverlapping(s, d, 0) }\n"
+        std.sys.Fs.write("$ws/pure_pkg/main.blood", std.bytes.of_str(pure_src))?
+        let neg_src = ""
+        neg_src.push("namespace ffi_neg\npub struct Nc { pub a: u64 }\npub struct Owned { pub a: u64, pub v: Vec<u8> }\npub linear struct Lin { pub a: u64 }\npub struct LeakError { pub s: [Nc] }\npriv fn take_mut(mut _s: [u64]) {}\n")
+        neg_src.push("pub fn nu1(p: std.ffi.Ptr<u64>) -> u64 { p.with_slice(0) { s => s.len() } }\n")
+        neg_src.push("pub fn nu2(p: std.ffi.MutPtr<u64>) -> u64 { p.with_slice_mut(0) { mut s => s.len() } }\n")
+        neg_src.push("pub fn nu3(p: std.ffi.Ptr<u64>) -> u64 { p.with_ref { v => v } }\n")
+        neg_src.push("pub fn nu4(p: std.ffi.MutPtr<u64>) -> u64 { p.with_mut { mut v => v } }\n")
+        neg_src.push("pub fn nu5(p: std.ffi.Ptr<u64>) -> u64 { p.read_unaligned() }\n")
+        neg_src.push("pub fn nu6(p: std.ffi.MutPtr<u64>) -> u64 { p.read_unaligned() }\n")
+        neg_src.push("pub fn nu7(p: std.ffi.MutPtr<u64>) { p.write_unaligned(1) }\n")
+        neg_src.push("pub fn nu8(s: std.ffi.Ptr<u64>, d: std.ffi.MutPtr<u64>) { std.ffi.copy_nonoverlapping(s, d, 0) }\n")
+        neg_src.push("pub fn e1(p: std.ffi.Ptr<Nc>) -> [Nc] needs { std.Unsafe } { p.with_slice(1) { (s: [Nc]) -> [Nc] => s } }\n")
+        neg_src.push("pub fn e2(p: std.ffi.MutPtr<Nc>) -> [Nc] needs { std.Unsafe } { p.with_slice_mut(1) { (mut s: [Nc]) -> [Nc] => s } }\n")
+        neg_src.push("pub fn e3(p: std.ffi.Ptr<Nc>) -> view Nc needs { std.Unsafe } { p.with_ref { (v: Nc) -> view Nc => v } }\n")
+        neg_src.push("pub fn e4(p: std.ffi.MutPtr<Nc>) -> view Nc needs { std.Unsafe } { p.with_mut { (mut v: Nc) -> view Nc => v } }\n")
+        neg_src.push("pub fn e5(p: std.ffi.Ptr<Nc>) -> u64 needs { std.Unsafe } { let x = p.with_slice(1) { s => s }; x[0].a }\n")
+        neg_src.push("pub fn e6(p: std.ffi.Ptr<Nc>) -> u64 needs { std.Unsafe } { let x = p.with_ref { (v: Nc) -> view Nc => v }; x.a }\n")
+        neg_src.push("pub fn e7(p: std.ffi.Ptr<Owned>) -> u64 needs { std.Unsafe } { let x = p.with_ref { v => v }; x.a }\n")
+        neg_src.push("pub fn e8(p: std.ffi.Ptr<Nc>) -> u64 needs { std.Unsafe } { let sv: Option<[Nc]> = .None; p.with_slice(1) { s: [Nc] => sv = .Some(s) }; match sv { .Some(s) => s[0].a, .None => 0 } }\n")
+        neg_src.push("pub fn e9(p: std.ffi.MutPtr<Nc>) -> u64 needs { std.Unsafe } { let sv: Option<[Nc]> = .None; p.with_slice_mut(1) { mut s: [Nc] => sv = .Some(s) }; match sv { .Some(s) => s[0].a, .None => 0 } }\n")
+        neg_src.push("pub fn e10(p: std.ffi.Ptr<Nc>) -> u64 needs { std.Unsafe } { let sv: Option<view Nc> = .None; p.with_ref { v: Nc => sv = .Some(v) }; match sv { .Some(v) => v.a, .None => 0 } }\n")
+        neg_src.push("pub fn e11(p: std.ffi.MutPtr<Nc>) -> u64 needs { std.Unsafe } { let sv: Option<view Nc> = .None; p.with_mut { mut v: Nc => sv = .Some(v) }; match sv { .Some(v) => v.a, .None => 0 } }\n")
+        neg_src.push("pub fn e12(p: std.ffi.MutPtr<Nc>, mut out: [Nc]) needs { std.Unsafe } { p.with_slice_mut(1) { mut s => out = s } }\n")
+        neg_src.push("pub fn e13(p: std.ffi.Ptr<Nc>) -> u64 needs { std.Unsafe } fails { LeakError } { p.with_slice(1) { s => fail LeakError { s } }?; 0 }\n")
+        neg_src.push("pub fn e14(p: std.ffi.MutPtr<u64>) -> u64 needs { std.Unsafe, std.tasks.Tasks } { scope { p.with_slice_mut(1) { mut s => let t = fork { s[0] = 1 }; let _ = std.tasks.Task.join(move t); 0 } } }\n")
+        neg_src.push("pub fn e15(p: std.ffi.Ptr<u64>) -> u64 needs { std.Unsafe, std.tasks.Tasks } { scope { let h = p.with_slice(1) { s => fork { s[0] } }; match std.tasks.Task.join(move h) { .Ok(v) => v, .Err(_) => 0 } } }\n")
+        neg_src.push("pub fn m1(p: std.ffi.Ptr<u64>) needs { std.Unsafe } { p.with_slice(4) { s => s[0] = 99 } }\n")
+        neg_src.push("pub fn m2(p: std.ffi.Ptr<u64>) needs { std.Unsafe } { p.with_slice(4) { s => let t = s; t[0] = 99 } }\n")
+        neg_src.push("pub fn m3(p: std.ffi.Ptr<u64>) needs { std.Unsafe } { p.with_slice(4) { s => take_mut(mut s) } }\n")
+        neg_src.push("pub fn m4(p: std.ffi.Ptr<u64>) needs { std.Unsafe } { p.with_slice(4) { s => let t = s; take_mut(mut t) } }\n")
+        neg_src.push("pub fn m5(p: std.ffi.Ptr<Nc>) needs { std.Unsafe } { p.with_ref { v => v.a = 1 } }\n")
+        neg_src.push("pub fn m6(p: std.ffi.Ptr<Owned>) needs { std.Unsafe } { p.with_ref { v => let t = v; t.v.push(1) } }\n")
+        neg_src.push("pub fn b1(p: std.ffi.Ptr<view u64>) -> u64 needs { std.Unsafe } { p.with_slice(0) { s => s.len() } }\n")
+        neg_src.push("pub fn b2(p: std.ffi.Ptr<[u8]>) -> u64 needs { std.Unsafe } { p.with_slice(0) { s => s.len() } }\n")
+        neg_src.push("pub fn b3(p: std.ffi.Ptr<fn()>) -> u64 needs { std.Unsafe } { p.with_slice(0) { s => s.len() } }\n")
+        neg_src.push("pub fn b4(p: std.ffi.Ptr<std.os.BorrowedFd>) -> u64 needs { std.Unsafe } { p.with_slice(0) { s => s.len() } }\n")
+        neg_src.push("pub fn b5(p: std.ffi.MutPtr<Lin>) -> u64 needs { std.Unsafe } { p.with_mut { mut l => l.a } }\n")
+        neg_src.push("pub fn b6(p: std.ffi.Ptr<Lin>) -> u64 needs { std.Unsafe } { p.with_ref { l => l.a } }\n")
+        neg_src.push("pub fn b7(p: std.ffi.Ptr<view u64>) -> view u64 needs { std.Unsafe } { p.read_unaligned() }\n")
+        neg_src.push("pub fn b8(p: std.ffi.Ptr<[u8]>) -> [u8] needs { std.Unsafe } { p.read_unaligned() }\n")
+        neg_src.push("pub fn b9(p: std.ffi.Ptr<fn()>) -> fn() needs { std.Unsafe } { p.read_unaligned() }\n")
+        neg_src.push("pub fn b10(s: std.ffi.Ptr<[u8]>, d: std.ffi.MutPtr<[u8]>) needs { std.Unsafe } { std.ffi.copy_nonoverlapping(s, d, 0) }\n")
+        neg_src.push("pub fn b11(p: std.ffi.Ptr<Nc>) -> Nc needs { std.Unsafe } { p.read_unaligned() }\n")
+        neg_src.push("pub fn b12(p: std.ffi.MutPtr<Nc>) needs { std.Unsafe } { p.write_unaligned(Nc { a: 1 }) }\n")
+        std.sys.Fs.write("$ws/ffi_neg/main.blood", std.bytes.of_str(neg_src))?
+        let loaded = std.tasks.run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        assert loaded.status is .Code { code: 0 }
+        // Positive user-package build and run.
+        let ok_bin = "$root/ffi_ok_bin"
+        let ok_build = std.tasks.run_blood_isolated_args(compiler, db, ws, "build", ["--dev", "ffi_ok.main", "-o", ok_bin.clone()])?
+        assert ok_build.status is .Code { code: 0 }
+        let ok_run = std.sys.Process.run_status(std.sys.command(ok_bin))?
+        assert ok_run.status is .Code { code: 0 }
+        // ZST `read_unaligned` fails closed in the BIR VM instead of returning a type-confused enum value.
+        // Strip inherited `BLOOD_RT_*` toggles so `--engine vm` enters the VM even under scrub runs.
+        let vm_cmd = std.sys.command(compiler)
+        std.sys.in_dir(mut vm_cmd, ws)
+        for a in ["--db", db.clone(), "--all-errors", "test", "--engine", "vm", "ffi_ok/vm_tests.blood"] {
+            std.sys.arg(mut vm_cmd, a)
+        }
+        let vm_env: Vec<str> = []
+        for kv in std.sys.inherited_env() {
+            if kv.starts_with("BLOOD_STD_STORE=") || kv.starts_with("BLOOD_CALLS=") || kv.starts_with("BLOOD_DB=") || kv.starts_with("BLOOD_RT_") { continue }
+            vm_env.push(kv.clone())
+        }
+        vm_env.push("BLOOD_STD_STORE=0")
+        vm_env.push("BLOOD_CALLS=off")
+        vm_cmd.env = .Some(vm_env)
+        let vm_res = std.sys.Process.run_status(vm_cmd)?
+        let vm_out = "${vm_res.stdout}\n${vm_res.stderr}"
+        assert !(vm_res.status is .Code { code: 0 }) && vm_out.contains("raw memory")
+        // Pure package without `ffi: Ffi {}` is refused `std.Unsafe` on every definition.
+        let pure_res = std.tasks.run_blood_isolated_flag(compiler, db, ws, "check", "--all-errors", "pure_pkg")?
+        let pure_out = "${pure_res.stdout}\n${pure_res.stderr}"
+        assert !(pure_res.status is .Code { code: 0 }) && pure_out.contains("3 definition(s) refused")
+        for name in ["pure_pkg.a", "pure_pkg.b", "pure_pkg.c"] {
+            assert_diag_refused(pure_out, name, "service_wiring")
+        }
+        // Negative FFI checks with per-definition diagnostic assertions.
+        let neg_res = std.tasks.run_blood_isolated_flag(compiler, db, ws, "check", "--all-errors", "ffi_neg")?
+        let neg_out = "${neg_res.stdout}\n${neg_res.stderr}"
+        if !(neg_res.status is .Code { code: 0 }) && neg_out.contains("41 definition(s) refused") {
+            for name in ["nu1", "nu2", "nu3", "nu4", "nu5", "nu6", "nu7", "nu8"] {
+                assert_diag_refused(neg_out, "ffi_neg.$name", "service_wiring")
+            }
+            for name in ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10", "e11", "e12"] {
+                assert_diag_refused(neg_out, "ffi_neg.$name", "view_escapes")
+            }
+            assert_diag_refused(neg_out, "ffi_neg.e13", "invalid_error_type")
+            assert_diag_refused(neg_out, "ffi_neg.e14", "worker_violation")
+            assert_diag_refused(neg_out, "ffi_neg.e15", "view_escapes")
+            for name in ["m1", "m2", "m3", "m4", "m5"] {
+                assert_diag_refused(neg_out, "ffi_neg.$name", "cannot_mutate_immutable_borrow")
+            }
+            assert_diag_refused(neg_out, "ffi_neg.m6", "moved_read_param")
+            for name in ["b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12"] {
+                assert_diag_refused(neg_out, "ffi_neg.$name", "type_argument")
+            }
+        } else {
+            let _ = try std.os.eprint(neg_out)
+            assert false
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_flat_addrs(raw: u64) needs { std.Unsafe } {
+    let pm = std.ffi.MutPtr.from_raw<PtrTestFlat>(raw)
+    let pr = std.ffi.Ptr.as_const(pm)
+    let want = raw + 8
+    assert pm.with_mut { mut s => s.words[0] = 11; s.tail = 22; test_slice_addr(s.words) } == want
+    assert pr.with_ref { s => assert s.words[0] == 11 && s.tail == 22; test_slice_addr(s.words) } == want
+    assert pm.with_slice_mut(1) { mut s => test_slice_addr(s[0].words) } == want
+    assert pr.with_slice(1) { s => test_slice_addr(s[0].words) } == want
+    let a_try_r: u64 = try {
+        pr.with_ref { s =>
+            if s.tail != 22 { fail PtrTestErrorA { code: 1 } }
+            test_slice_addr(s.words)
+        }?
+    } catch { PtrTestErrorA { .. } => 0 }
+    let a_try_m: u64 = try {
+        pm.with_mut { mut s =>
+            if s.tail != 22 { fail PtrTestErrorA { code: 2 } }
+            s.tail = 33
+            test_slice_addr(s.words)
+        }?
+    } catch { PtrTestErrorA { .. } => 0 }
+    assert a_try_r == want && a_try_m == want
+    assert pr.with_ref { s => s.tail } == 33
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_huge_slices(raw: u64) needs { std.Unsafe } {
+    let pm = std.ffi.MutPtr.from_raw<PtrTestHuge>(raw)
+    let pr = std.ffi.Ptr.as_const(pm)
+    let want = raw + 8
+    let last: u64 = 67_108_863
+    assert pm.with_slice_mut(1) { mut s =>
+        s[0].head = 0x1122_3344_5566_7788
+        s[0].pad[last] = 0xAB
+        s[0].tail = 0x99AA_BBCC_DDEE_FF00
+        test_slice_addr(s)
+    } == raw
+    assert pr.with_slice(1) { s =>
+        assert s[0].head == 0x1122_3344_5566_7788 && s[0].pad[last] == 0xAB && s[0].tail == 0x99AA_BBCC_DDEE_FF00
+        test_slice_addr(s)
+    } == raw
+    let pmc = std.ffi.MutPtr.from_raw<[u8; 67_108_864]>(want)
+    let prc = std.ffi.Ptr.as_const(pmc)
+    assert pmc.with_slice_mut(1) { mut s => s[0][0] = 0x5C; test_slice_addr(s) } == want
+    assert prc.with_slice(1) { s => assert s[0][0] == 0x5C && s[0][last] == 0xAB; test_slice_addr(s) } == want
+}
+
+test "scoped helpers preserve exact address identity on flat structs and with_slice avoids copying 64 MiB types" {
+    let flat_pin = PtrTestPin { value: PtrTestFlat { head: 1, words: [0; 40], tail: 2 } }
+    provide { std.Unsafe } {
+        verify_flat_addrs(test_pin_addr(flat_pin))
+    }
+    let _ = flat_pin.value.head
+    if std.os.target() is .Wasm { return }
+    assert std.mem.size_of<PtrTestHuge>() > 67_108_864
+    provide { HeapProbe } {
+        let .Some(mem) = HeapProbe.alloc_zero(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(std.mem.size_of<PtrTestHuge>())) else { assert false; return }
+        defer HeapProbe.release(std.ffi.Ptr.as_const(mem))
+        provide { std.Unsafe } {
+            verify_huge_slices(mem.raw())
+        }
     }
 }
