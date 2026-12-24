@@ -34,7 +34,6 @@ priv const DARKEN_LUMINANCE_DROP: f32 = 0.6
 priv const MITER_LIMIT: f64 = 1.5
 priv const MITER_MIN_DENOM: f64 = 0.05
 priv const STRAIGHT_TURN_EPS: f64 = 1.0e-12
-priv const BISECTOR_MIN_LEN: f64 = 1.0e-12
 
 /// Outline rendering mode controlling parametric geometric stem darkening.
 @derive(Copy, Eq, Hash, Show)
@@ -132,7 +131,8 @@ priv struct IsotropicEdge {
 priv struct FlattenSink {
     priv pixels_per_em: f64,
     priv units_per_em: f64,
-    priv phase_x: f64,
+    priv phase_numerator: f64,
+    priv x_denominator: f64,
     priv mode: FlattenSink.Mode,
     priv state: FlattenSink.State,
     priv start: Point2,
@@ -207,7 +207,8 @@ pub fn Rasterizer.new() -> Rasterizer {
         sink: FlattenSink {
             pixels_per_em: 1.0,
             units_per_em: 1.0,
-            phase_x: 0.0,
+            phase_numerator: 0.0,
+            x_denominator: SUBPIXEL_PHASE_DENOMINATOR.to_f64(),
             mode: .Segments,
             state: .Closed,
             start: origin,
@@ -255,19 +256,22 @@ priv fn points_close(a: Point2, b: Point2) -> bool {
 }
 
 /// Resets `sink` for a new glyph while retaining its allocated buffers. Caller passes finite
-/// positive `pixels_per_em` (widened from `f32`) and `units_per_em`. Kept as a free `priv fn` so
-/// sibling files in `namespace font` can call it without exposing a `pub` method.
+/// positive `pixels_per_em` (widened from `f32`), integer `units_per_em` in `1..=16_384`, and
+/// `subpixel_phase_x < SUBPIXEL_PHASE_DENOMINATOR`. Kept as a free `priv fn` so sibling files in
+/// `namespace font` can call it without exposing a `pub` method.
 priv fn reset_flatten_sink(
     mut sink: FlattenSink,
     pixels_per_em: f64,
     units_per_em: f64,
-    phase_x: f64,
+    subpixel_phase_x: u8,
     mode: FlattenSink.Mode,
 ) {
     let origin = Point2 { x: 0.0, y: 0.0 }
+    let phase_denominator = SUBPIXEL_PHASE_DENOMINATOR.to_f64()
     sink.pixels_per_em = pixels_per_em
     sink.units_per_em = units_per_em
-    sink.phase_x = phase_x
+    sink.phase_numerator = subpixel_phase_x.to_f64() * units_per_em
+    sink.x_denominator = phase_denominator * units_per_em
     sink.mode = mode
     sink.state = .Closed
     sink.start = origin
@@ -282,9 +286,14 @@ priv fn reset_flatten_sink(
 
 @inline
 priv fn FlattenSink.map_point(mut sink: FlattenSink, x: f32, y: f32) -> Option<Point2> {
-    // x, y, and pixels_per_em are widened from f32 (24-bit significand each), so their product is
-    // exact in f64 (53-bit significand) and one division preserves exact integer pixel boundaries.
-    let px = (x.to_f64() * sink.pixels_per_em) / sink.units_per_em + sink.phase_x
+    // x, y, and pixels_per_em are widened from f32 (24-bit significand each), and
+    // SUBPIXEL_PHASE_DENOMINATOR = 60 = 15 * 4 has a 4-bit odd part, so (x * ppem) * 60 uses at
+    // most 24 + 24 + 4 = 52 <= 53 significand bits and is exact in f64 (no overflow/underflow).
+    // Whenever the true x is an integer k with |k| <= 2^26 (and upem <= 16_384), both
+    // 60 * x * ppem and k * 60 * upem are exact integers of magnitude < 2^46, so the sum and single
+    // division return k bit-exactly for every phase in 0..60 (and -0.0 + 0.0 yields +0.0).
+    let scaled_x = (x.to_f64() * sink.pixels_per_em) * SUBPIXEL_PHASE_DENOMINATOR.to_f64()
+    let px = (scaled_x + sink.phase_numerator) / sink.x_denominator
     let raw_y = -(y.to_f64() * sink.pixels_per_em) / sink.units_per_em
     let py = if raw_y == 0.0 { 0.0 } else { raw_y }
     if !coord_ok_f64(px) || !coord_ok_f64(py) {
@@ -379,6 +388,19 @@ priv fn wang_steps(m2: f64, coeff: f64, remaining: u32) -> Option<u32> {
     .Some(nf.to_u32())
 }
 
+/// Linear interpolation for `t` in `[0.0, 1.0]` and finite `a, b` (with `|b - a|` finite).
+/// Preserves `a == b` bit-exactly and always stays within `[min(a, b), max(a, b)]` (for
+/// `t > 0.5`, `1.0 - t` is exact by Sterbenz's lemma and both branches step at most halfway).
+@inline
+priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    if t <= 0.5 { a + (b - a) * t } else { b + (a - b) * (1.0 - t) }
+}
+
+@inline
+priv fn lerp_point(a: Point2, b: Point2, t: f64) -> Point2 {
+    Point2 { x: lerp_f64(a.x, b.x, t), y: lerp_f64(a.y, b.y, t) }
+}
+
 impl OutlineSink for FlattenSink {
     fn move_to(mut sink: FlattenSink, x: f32, y: f32) {
         sink.close_contour()
@@ -423,17 +445,13 @@ impl OutlineSink for FlattenSink {
         }
         sink.segment_count += steps
         sink.reserve(steps.to_u64())
-        let inv_n = 1.0 / steps.to_f64()
+        let step_count = steps.to_f64()
         let i: u32 = 1
         while i < steps {
-            let t = i.to_f64() * inv_n
-            let u = (steps - i).to_f64() * inv_n
-            let uu = u * u
-            let tt = t * t
-            let ut2 = 2.0 * (u * t)
-            let nx = (uu * p0.x + tt * p2.x) + ut2 * c.x
-            let ny = (uu * p0.y + tt * p2.y) + ut2 * c.y
-            sink.push_step(Point2 { x: nx, y: ny })
+            let t = i.to_f64() / step_count
+            let q0 = lerp_point(p0, c, t)
+            let q1 = lerp_point(c, p2, t)
+            sink.push_step(lerp_point(q0, q1, t))
             i += 1
         }
         sink.push_step(p2)
@@ -471,17 +489,16 @@ impl OutlineSink for FlattenSink {
         }
         sink.segment_count += steps
         sink.reserve(steps.to_u64())
-        let inv_n = 1.0 / steps.to_f64()
+        let step_count = steps.to_f64()
         let i: u32 = 1
         while i < steps {
-            let t = i.to_f64() * inv_n
-            let u = (steps - i).to_f64() * inv_n
-            let u3 = u * u * u
-            let t3 = t * t * t
-            let ut3 = 3.0 * (u * t)
-            let nx = (u3 * p0.x + t3 * p3.x) + ut3 * (u * c1.x + t * c2.x)
-            let ny = (u3 * p0.y + t3 * p3.y) + ut3 * (u * c1.y + t * c2.y)
-            sink.push_step(Point2 { x: nx, y: ny })
+            let t = i.to_f64() / step_count
+            let q0 = lerp_point(p0, c1, t)
+            let q1 = lerp_point(c1, c2, t)
+            let q2 = lerp_point(c2, p3, t)
+            let r0 = lerp_point(q0, q1, t)
+            let r1 = lerp_point(q1, q2, t)
+            sink.push_step(lerp_point(r0, r1, t))
             i += 1
         }
         sink.push_step(p3)
@@ -493,7 +510,8 @@ impl OutlineSink for FlattenSink {
 }
 
 /// Coordinate-scaled perpendicular-distance tolerance for collinearity checks. At `2^26` px this is
-/// ~`4.77e-7` px (covering `f64` mapping and Bernstein rounding, still > 20x below vertex dedup).
+/// ~`4.77e-7` px (covering `f64` mapping and de Casteljau rounding, still > 20x below vertex
+/// dedup).
 @inline
 priv fn collinear_tolerance(max_coord: f64) -> f64 {
     std.f64.max(COLLINEAR_MIN_TOLERANCE, COLLINEAR_ULP_FACTOR * std.f64.EPSILON * max_coord)
@@ -564,10 +582,20 @@ priv fn ring_metrics(ring: [Point2]) -> RingMetrics {
     perimeter += std.f64.sqrt(px * px + py * py)
     // By the shoelace gradient, vertex rounding of O(eps * max_coord) shifts area2 by at most
     // O(eps * max_coord * perimeter) independent of vertex count; 32 * eps leaves headroom for
-    // mapping, subpixel phase addition, Bernstein evaluation, and compensated summation.
+    // combined scale/phase mapping, de Casteljau evaluation, and compensated summation.
     let error_scale = max_coord * perimeter + sum_abs_cross
     let area_error = AREA_ERROR_ULP_FACTOR * std.f64.EPSILON * error_scale
     RingMetrics { area2: area_sum + area_comp, area_error, max_coord }
+}
+
+/// Returns the maximum coordinate magnitude of a non-empty contour.
+priv fn ring_max_coord(ring: [Point2]) -> f64 {
+    let max_coord: f64 = 0.0
+    for point in ring {
+        let magnitude = std.f64.max(std.f64.abs(point.x), std.f64.abs(point.y))
+        max_coord = std.f64.max(max_coord, magnitude)
+    }
+    max_coord
 }
 
 /// Returns `true` when every vertex of a non-empty contour lies within `tolerance` px of the line
@@ -621,6 +649,23 @@ priv fn is_forward_collinear(a: Point2, b: Point2, c: Point2, tolerance_sq: f64)
     cross * cross <= tolerance_sq * (acx * acx + acy * acy)
 }
 
+/// Returns `true` when `a -> b -> c` reverses direction (`(b - a) . (c - b) < 0`) and the shorter
+/// incident edge lies within `sqrt(tolerance_sq)` of the line through the longer incident edge,
+/// catching exact and numerically antiparallel 180-degree folds.
+@inline
+priv fn is_backward_collinear(a: Point2, b: Point2, c: Point2, tolerance_sq: f64) -> bool {
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let bcx = c.x - b.x
+    let bcy = c.y - b.y
+    if abx * bcx + aby * bcy >= 0.0 {
+        return false
+    }
+    let longer_sq = std.f64.max(abx * abx + aby * aby, bcx * bcx + bcy * bcy)
+    let cross = abx * bcy - aby * bcx
+    cross * cross <= tolerance_sq * longer_sq
+}
+
 /// Copies `ring` into `out` while stripping forward-collinear vertices in `O(n)` time, returning
 /// the `head` offset of the active slice `out[head..out.len()]`. Because every dropped vertex has
 /// `(b - a) . (c - b) > 0`, `|c - a| > |b - a|`, so surviving edges remain strictly non-zero.
@@ -652,6 +697,22 @@ priv fn strip_collinear_into(ring: [Point2], tolerance: f64, mut out: Vec<Point2
         break
     }
     head
+}
+
+/// Rejects collinear contours (`ring.len() >= 3`) and strips forward-collinear vertices into
+/// `simplified`, returning `.Some(head)` for the active slice `simplified[head..simplified.len()]`
+/// when at least 3 vertices survive.
+priv fn prepare_ring_into(ring: [Point2], mut simplified: Vec<Point2>) -> Option<u64> {
+    let tolerance = collinear_tolerance(ring_max_coord(ring))
+    if ring_is_collinear(ring, tolerance) {
+        return .None
+    }
+    let head = strip_collinear_into(ring, tolerance, mut simplified)
+    // Chained drops within tolerance can shrink a nearly collinear 4+-gon below 3 vertices.
+    if simplified.len() - head < 3 {
+        return .None
+    }
+    .Some(head)
 }
 
 /// Unit tangent, outward unit normal, and length of a deduplicated edge (`|b - a| >= 1e-5`) in
@@ -694,24 +755,28 @@ priv fn dilate_ring_into(
     rx: f64,
     ry: f64,
     sign: f64,
+    tolerance_sq: f64,
     mut dilated: Vec<Point2>,
     mut segments: Vec<LineSegment>,
 ) fails { Error } {
     let n = ring.len()
     dilated.clear()
     dilated.reserve(n)
-    let e0 = isotropic_edge(ring[n - 1], ring[0], rx, ry, sign)
+    let previous = ring[n - 1]
+    let e0 = isotropic_edge(previous, ring[0], rx, ry, sign)
     let i: u64 = 0
     while i < n {
         let next_index = if i + 1 < n { i + 1 } else { 0 }
         let vertex = ring[i]
-        let e1 = isotropic_edge(vertex, ring[next_index], rx, ry, sign)
+        let next_vertex = ring[next_index]
+        let e1 = isotropic_edge(vertex, next_vertex, rx, ry, sign)
         let turn = (e0.ux * e1.uy - e0.uy * e1.ux) * sign
         let dot = e0.nx * e1.nx + e0.ny * e1.ny
         let denom = 1.0 + dot
         if std.f64.abs(turn) <= STRAIGHT_TURN_EPS && dot > 0.0 {
             push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
-        } else if turn > 0.0 {
+        } else if turn > STRAIGHT_TURN_EPS
+            && !is_backward_collinear(previous, vertex, next_vertex, tolerance_sq) {
             // |n0 + n1|^2 / (1 + dot)^2 == 2 / denom, so this checks |miter| <= MITER_LIMIT.
             if denom * MITER_LIMIT * MITER_LIMIT >= 2.0 {
                 let mx = (e0.nx + e1.nx) / denom
@@ -719,19 +784,20 @@ priv fn dilate_ring_into(
                 push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
             } else {
                 // Clamped 3-vertex fan keeps both offset edges at unit distance up to vertex.
-                let bx = e0.nx + e1.nx
-                let by = e0.ny + e1.ny
-                let bisector_len = std.f64.sqrt(bx * bx + by * by)
-                let (mx, my): (f64, f64) = if bisector_len > BISECTOR_MIN_LEN {
-                    ((bx / bisector_len) * MITER_LIMIT, (by / bisector_len) * MITER_LIMIT)
-                } else {
-                    (e0.ux * MITER_LIMIT, e0.uy * MITER_LIMIT)
-                }
+                // Here denom < 8/9 (dot < -1/9) and turn > 0, so u0 - u1 is parallel to and
+                // aligned with n0 + n1 for both signs with |u0 - u1| = sqrt(2 * (1 - dot)) > 1.49.
+                let bisector_x = e0.ux - e1.ux
+                let bisector_y = e0.uy - e1.uy
+                let bisector_length = std.f64.sqrt(
+                    bisector_x * bisector_x + bisector_y * bisector_y,
+                )
+                let miter_x = (bisector_x / bisector_length) * MITER_LIMIT
+                let miter_y = (bisector_y / bisector_length) * MITER_LIMIT
                 push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
-                push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
+                push_offset_point(vertex, miter_x, miter_y, rx, ry, mut dilated)?
                 push_offset_point(vertex, e1.nx, e1.ny, rx, ry, mut dilated)?
             }
-        } else if turn < 0.0
+        } else if turn < -STRAIGHT_TURN_EPS
             && denom >= MITER_MIN_DENOM
             && (-turn) / denom <= 0.5 * std.f64.min(e0.length, e1.length) {
             // Concave-ink miter trim is tan(theta / 2) = (-turn) / denom; fitting within both
@@ -740,12 +806,13 @@ priv fn dilate_ring_into(
             let my = (e0.ny + e1.ny) / denom
             push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
         } else {
-            // Exact Chen-McMains concave join p_a -> v -> p_b (also handles exact 180-degree folds
-            // where turn == 0 and dot < 0), keeping |winding| >= 1 across collapsed regions.
+            // Exact Chen-McMains concave join p_a -> v -> p_b (including exact and numerically
+            // antiparallel 180-degree folds), keeping |winding| >= 1 across collapsed regions.
             push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
             push_offset_point(vertex, 0.0, 0.0, rx, ry, mut dilated)?
             push_offset_point(vertex, e1.nx, e1.ny, rx, ry, mut dilated)?
         }
+        previous = vertex
         e0 = e1
         i += 1
     }
@@ -756,13 +823,16 @@ priv fn dilate_ring_into(
 /// winding-number-preserving rule (Chen and McMains 2005) and appends non-horizontal edges to
 /// `segments`. Caller ensures `rx > 0.0` and `ry > 0.0` (widened from `f32`).
 ///
-/// Collinear contours are skipped unconditionally. When total signed area falls within its
-/// rounding-error bound, or for an individual non-collinear contour within its error bound,
-/// contours are emitted undilated. Otherwise forward-collinear vertices are stripped so offsetting
-/// is invariant under straight-edge subdivision; collapsed counters, thin arms, and narrow ink
-/// traps retain `|winding| >= 1` and stay filled while surviving lobes stay open. Because the
-/// analytic accumulator integrates signed winding, overlapping `|winding| >= 2` ribbons inside a
-/// partially covered pixel can slightly over-darken that pixel toward `255`.
+/// Collinear contours are skipped unconditionally, and forward-collinear vertices are stripped
+/// before computing signed-area metrics (also skipping nearly collinear contours that shrink below
+/// 3 vertices) so orientation, degeneracy checks, and offsetting are invariant under straight-edge
+/// subdivision. When total signed area falls within its rounding-error bound, every non-collinear
+/// contour is emitted undilated; otherwise any individual non-collinear contour within its own
+/// error bound (such as a symmetric bowtie) is emitted undilated while the remaining contours are
+/// dilated. Collapsed counters, thin arms, and narrow ink traps retain `|winding| >= 1` and stay
+/// filled while surviving lobes stay open. Because the analytic accumulator integrates signed
+/// winding, overlapping `|winding| >= 2` ribbons inside a partially covered pixel can slightly
+/// over-darken that pixel toward `255`.
 priv fn dilate_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
@@ -781,10 +851,9 @@ priv fn dilate_contours_into(
     let total_error: f64 = 0.0
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let metrics = ring_metrics(ring)
-        if ring_is_collinear(ring, collinear_tolerance(metrics.max_coord)) {
-            continue
-        }
+        let .Some(head) = prepare_ring_into(ring, mut simplified) else { continue }
+        let end = simplified.len()
+        let metrics = ring_metrics(simplified.view_of()[head..end])
         let (next_sum, next_comp) = neumaier_add(total_sum, total_comp, metrics.area2)
         total_sum = next_sum
         total_comp = next_comp
@@ -794,37 +863,31 @@ priv fn dilate_contours_into(
     if std.f64.abs(total_area) <= total_error {
         for span in contours {
             let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-            let metrics = ring_metrics(ring)
-            if !ring_is_collinear(ring, collinear_tolerance(metrics.max_coord)) {
-                emit_ring_segments(ring, mut segments)
-            }
+            let .Some(head) = prepare_ring_into(ring, mut simplified) else { continue }
+            let end = simplified.len()
+            emit_ring_segments(simplified.view_of()[head..end], mut segments)
         }
         return
     }
     let sign: f64 = if total_area > 0.0 { 1.0 } else { -1.0 }
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let metrics = ring_metrics(ring)
-        let tolerance = collinear_tolerance(metrics.max_coord)
-        if ring_is_collinear(ring, tolerance) {
-            continue
-        }
+        let .Some(head) = prepare_ring_into(ring, mut simplified) else { continue }
+        let end = simplified.len()
+        let active = simplified.view_of()[head..end]
+        let metrics = ring_metrics(active)
         if std.f64.abs(metrics.area2) <= metrics.area_error {
             // Preserve symmetric bowties undilated and let retraced paths cancel to zero ink.
-            emit_ring_segments(ring, mut segments)
+            emit_ring_segments(active, mut segments)
             continue
         }
-        let head = strip_collinear_into(ring, tolerance, mut simplified)
-        let end = simplified.len()
-        // Chained drops within tolerance can shrink a nearly collinear 4+-gon below 3 vertices.
-        if end - head < 3 {
-            continue
-        }
+        let tolerance = collinear_tolerance(metrics.max_coord)
         dilate_ring_into(
-            simplified.view_of()[head..end],
+            active,
             rx,
             ry,
             sign,
+            tolerance * tolerance,
             mut dilated,
             mut segments,
         )?
@@ -832,8 +895,9 @@ priv fn dilate_contours_into(
 }
 
 /// Computes the tight integer Y-down bounding box of `segments`. Caller ensures every segment
-/// coordinate is finite and bounded by `MAX_OUTLINE_COORDINATE` (`2^26`, plus at most a few ULPs
-/// from Bernstein evaluation), so `floor(min_x)` and `floor(min_y)` always fit in `i32`.
+/// coordinate is finite and bounded by `MAX_OUTLINE_COORDINATE` (`2^26`; de Casteljau `lerp_f64`
+/// keeps flattened curve points within the control-point coordinate bounds), so `floor(min_x)` and
+/// `floor(min_y)` always fit in `i32`.
 priv fn compute_placement(segments: [LineSegment]) -> Placement fails { Error } {
     if segments.is_empty() {
         return Placement { left: 0, top: 0, width: 0, height: 0 }
@@ -956,9 +1020,9 @@ priv fn accum_row_span(
     if c0 == c1 {
         let mid = 0.5 * (lo_x + hi_x) - c0.to_f32()
         let area = (1.0 - mid) * sh
-        let idx = row_base + c0
-        accum[idx] += area
-        accum[idx + 1] += sh - area
+        let index = row_base + c0
+        accum[index] += area
+        accum[index + 1] += sh - area
     } else {
         charge_work(mut work_left, c1 - c0, 0)?
         accum_multi_col(mut accum, row_base, c0, c1, lo_x, hi_x, sh)
@@ -999,20 +1063,20 @@ priv fn raster_line(
         let a_unit = (1.0 - frac_l) * dir
         let r_unit = frac_l * dir
         let top_h = (y_first + 1).to_f32() - sy
-        let idx = y_first * stride + c0
-        accum[idx] += a_unit * top_h
-        accum[idx + 1] += r_unit * top_h
+        let index = y_first * stride + c0
+        accum[index] += a_unit * top_h
+        accum[index + 1] += r_unit * top_h
         let row = y_first + 1
-        idx += stride
+        index += stride
         while row < last_row {
-            accum[idx] += a_unit
-            accum[idx + 1] += r_unit
+            accum[index] += a_unit
+            accum[index + 1] += r_unit
             row += 1
-            idx += stride
+            index += stride
         }
         let bot_h = ey - last_row.to_f32()
-        accum[idx] += a_unit * bot_h
-        accum[idx + 1] += r_unit * bot_h
+        accum[index] += a_unit * bot_h
+        accum[index + 1] += r_unit * bot_h
         return
     }
     let sx64 = sx.to_f64()
@@ -1184,7 +1248,6 @@ pub fn Rasterizer.rasterize_into(
     // before a single division without overflow or underflow for any finite positive f32 ppem.
     let pixels_per_em = options.pixels_per_em.to_f64()
     let units_per_em = face.metrics().units_per_em.to_f64()
-    let phase_x = options.subpixel_phase_x.to_f64() / SUBPIXEL_PHASE_DENOMINATOR.to_f64()
     let (rx, ry): (f32, f32) = match options.mode {
         .Smoothed => stem_darkening_radius(options.pixels_per_em, options.ink_luminance),
         .Crisp => (0.0, 0.0),
@@ -1196,7 +1259,13 @@ pub fn Rasterizer.rasterize_into(
     } else {
         .Contours
     }
-    reset_flatten_sink(mut rasterizer.sink, pixels_per_em, units_per_em, phase_x, collect_mode)
+    reset_flatten_sink(
+        mut rasterizer.sink,
+        pixels_per_em,
+        units_per_em,
+        options.subpixel_phase_x,
+        collect_mode,
+    )
     face.outline_into(glyph, mut rasterizer.outline, mut rasterizer.sink)?
     rasterize_collected_into(mut rasterizer, rx.to_f64(), ry.to_f64(), mut out)?
 }

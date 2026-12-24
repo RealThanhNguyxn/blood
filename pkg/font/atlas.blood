@@ -308,9 +308,9 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
     if width == 0 || height == 0 {
         return .Some(Atlas.Region { page: 0, x: 0, y: 0, width: 0, height: 0 })
     }
-    let pad = atlas.config.padding.to_u32()
-    let pw = width.to_u32() + pad
-    let ph = height.to_u32() + pad
+    let padding = atlas.config.padding.to_u32()
+    let pw = width.to_u32() + padding
+    let ph = height.to_u32() + padding
     let atlas_w = atlas.config.width.to_u32()
     let max_h = atlas.config.max_height
     let max_h32 = max_h.to_u32()
@@ -370,12 +370,13 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
         }
         i += 1
     }
-    let .Some(vi) = victim else { return .None }
-    skyline_reset(mut atlas.pages[vi].nodes, atlas_w)
-    let victim_h = atlas.pages[vi].height
-    atlas.pages[vi].height = grown_height(victim_h, ph, max_h)
-    atlas.pages[vi].generation += 1
+    let .Some(victim_index) = victim else { return .None }
+    skyline_reset(mut atlas.pages[victim_index].nodes, atlas_w)
+    let victim_height = atlas.pages[victim_index].height
+    atlas.pages[victim_index].height = grown_height(victim_height, ph, max_h)
+    atlas.pages[victim_index].generation += 1
     .Some(commit_page_fit(
-        mut atlas.pages[vi], vi.to_u16(), origin, width, height, pw, ph, frame,
+        mut atlas.pages[victim_index], victim_index.to_u16(), origin,
+        width, height, pw, ph, frame,
     ))
 }
