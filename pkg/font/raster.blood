@@ -40,9 +40,9 @@ priv const STRAIGHT_TURN_EPS: f64 = 1.0e-12
 // ACCUM_ONE plus <= 4098 LSB rounding slack across a row), so |accum[i]| and the row prefix sum
 // stay below 2^61 << std.i64.MAX (never overflowing or reaching std.i64.MIN).
 priv const ACCUM_SHIFT: i64 = 40
-priv const ACCUM_ONE: i64 = 1i64 << 40i64
-priv const ACCUM_HALF: i64 = 1i64 << 39i64
-priv const ACCUM_SCALE: f64 = 1_099_511_627_776.0
+priv const ACCUM_ONE: i64 = 1 << ACCUM_SHIFT
+priv const ACCUM_HALF: i64 = ACCUM_ONE >> 1
+priv const ACCUM_SCALE: f64 = ACCUM_ONE.to_f64()
 
 /// Outline rendering mode controlling parametric geometric stem darkening.
 @derive(Copy, Eq, Hash, Show)
@@ -506,9 +506,10 @@ priv fn emit_ring_segments(ring: [Point2], mut segments: Vec<LineSegment>) {
     }
 }
 
-/// Computes compensated signed double-area and a coordinate-scaled rounding-error bound for a
-/// closed contour (`ring.len() >= 3`), anchored at `ring[0]`, using `tolerance` from
-/// `prepare_ring_into`. Caller ensures coordinates are bounded by `MAX_OUTLINE_COORDINATE`
+/// Computes compensated signed double-area and a coordinate-scaled rounding-error bound for a raw
+/// (un-stripped, un-deduped) closed contour (`ring.len() >= 3`), anchored at `ring[0]`, using the
+/// edge-delta shoelace identity `px * dy - py * dx` and `tolerance` from
+/// `non_collinear_tolerance`. Caller ensures coordinates are bounded by `MAX_OUTLINE_COORDINATE`
 /// (`|dx|, |dy| <= 2^27`), so `dx * dx + dy * dy` and `sum_abs_cross` cannot overflow `f64`.
 priv fn ring_metrics(ring: [Point2], tolerance: f64) -> RingMetrics {
     let ox = ring[0].x
@@ -526,25 +527,28 @@ priv fn ring_metrics(ring: [Point2], tolerance: f64) -> RingMetrics {
         let dx = cur.x - prev.x
         let dy = cur.y - prev.y
         perimeter += std.f64.sqrt(dx * dx + dy * dy)
-        let cx = cur.x - ox
-        let cy = cur.y - oy
-        let term0 = px * cy
-        let term1 = cx * py
+        let term0 = px * dy
+        let term1 = py * dx
         let (next_sum, next_comp) = neumaier_add(area_sum, area_comp, term0 - term1)
         area_sum = next_sum
         area_comp = next_comp
         sum_abs_cross += std.f64.abs(term0) + std.f64.abs(term1)
         prev = cur
-        px = cx
-        py = cy
+        px = cur.x - ox
+        py = cur.y - oy
         i += 1
     }
     perimeter += std.f64.sqrt(px * px + py * py)
-    // `tolerance = collinear_tolerance(max_coord) >= 32 * eps * max_coord` from
-    // `prepare_ring_into`, so `tolerance * perimeter` covers both O(eps * max_coord) vertex
-    // rounding (by the shoelace gradient, independent of vertex count) and any <= tolerance vertex
-    // shift from collinear stripping, while `32 * eps * sum_abs_cross` covers cross-product and
-    // compensated-summation rounding.
+    // `px * dy - py * dx == (prev.x - ox) * (cur.y - oy) - (prev.y - oy) * (cur.x - ox)` in real
+    // arithmetic, so `sum_abs_cross` (and `area_error`) stays bounded by O(radius * perimeter)
+    // independent of vertex count under straight-edge subdivision (not necessarily bit-identical
+    // on diagonal splits). In IEEE-754 f64 (u = eps / 2), each `px * dy - py * dx` term has
+    // rounding error <= 5u * (|term0| + |term1|) plus negligible subnormal O(2^-1075)
+    // (non_collinear_tolerance ensures perimeter > 2 * tolerance >= 2e-12), and per-contour plus
+    // cross-contour Neumaier summation over <= MAX_SEGMENTS terms adds <= 6u * sum_abs_cross, well
+    // inside 32 * eps * sum_abs_cross (64u). `tolerance * perimeter`
+    // (tolerance >= 32 * eps * max_coord) covers O(eps * max_coord) vertex-mapping rounding by the
+    // shoelace gradient, independent of vertex count.
     let area_error = tolerance * perimeter + ROUNDING_ULP_FACTOR * std.f64.EPSILON * sum_abs_cross
     RingMetrics { area2: area_sum + area_comp, area_error }
 }
@@ -593,21 +597,44 @@ priv fn ring_is_collinear(ring: [Point2], tolerance: f64) -> bool {
     true
 }
 
-/// Returns `true` when `b` lies strictly forward between `a` and `c` (`(b - a) . (c - b) > 0`, so
-/// 180-degree folds and backward turns are kept) and within `sqrt(tolerance_sq)` of chord `a -> c`.
+/// Returns the perpendicular distance from `b` to chord `a -> c` when `b` lies strictly forward
+/// between `a` and `c` (`(b - a) . (c - b) > 0`, keeping 180-degree folds and backward turns) and
+/// that distance is at most `max_offset`.
 @inline
-priv fn is_forward_collinear(a: Point2, b: Point2, c: Point2, tolerance_sq: f64) -> bool {
+priv fn forward_collinear_offset(
+    a: Point2,
+    b: Point2,
+    c: Point2,
+    max_offset: f64,
+) -> Option<f64> {
+    if max_offset < 0.0 {
+        return .None
+    }
     let abx = b.x - a.x
     let aby = b.y - a.y
     let bcx = c.x - b.x
     let bcy = c.y - b.y
     if abx * bcx + aby * bcy <= 0.0 {
-        return false
+        return .None
     }
     let acx = c.x - a.x
     let acy = c.y - a.y
-    let cross = abx * acy - aby * acx
-    cross * cross <= tolerance_sq * (acx * acx + acy * acy)
+    let chord_sq = acx * acx + acy * acy
+    if chord_sq <= 0.0 {
+        return .None
+    }
+    let cross = abx * bcy - aby * bcx
+    if cross == 0.0 {
+        return .Some(0.0)
+    }
+    if cross * cross > max_offset * max_offset * chord_sq {
+        return .None
+    }
+    let offset = std.f64.abs(cross) / std.f64.sqrt(chord_sq)
+    if offset > max_offset {
+        return .None
+    }
+    .Some(offset)
 }
 
 /// Returns `true` when `a -> b -> c` reverses direction (`(b - a) . (c - b) < 0`) and the shorter
@@ -627,60 +654,78 @@ priv fn is_backward_collinear(a: Point2, b: Point2, c: Point2, tolerance_sq: f64
     cross * cross <= tolerance_sq * longer_sq
 }
 
-/// Copies `ring` into `out` while stripping forward-collinear vertices in `O(n)` time, returning
-/// the `head` offset of the active slice `out[head..out.len()]`. Because every dropped vertex has
-/// `(b - a) . (c - b) > 0`, `|c - a| > |b - a|`, so surviving edges remain strictly non-zero.
+/// Copies `ring` into `out` in a single `O(n)` pass (plus one tail and one head wrap-around check)
+/// while stripping forward-collinear vertices, returning the `head` offset of the active slice
+/// `out[head..out.len()]`. Tracks cumulative perpendicular drift in `O(1)` state via the triangle
+/// inequality: since `(b - a) . (c - b) > 0` projects `b` inside segment `a -> c`, dropping `b`
+/// raises the distance of previously dropped points on `a -> b` and `b -> c` to `a -> c` by at most
+/// `dist(b, line(a, c))`. Every dropped vertex stays within `tolerance` of its surviving chord (up
+/// to `f64` rounding), so chained drops cannot collapse a gently curved contour beyond `tolerance`,
+/// and `|c - a| > |b - a|` keeps surviving edges strictly non-zero.
 priv fn strip_collinear_into(ring: [Point2], tolerance: f64, mut out: Vec<Point2>) -> u64 {
-    let tolerance_sq = tolerance * tolerance
     out.clear()
     out.reserve(ring.len())
-    for p in ring {
-        while out.len() >= 2 {
-            let n = out.len()
-            if !is_forward_collinear(out[n - 2], out[n - 1], p, tolerance_sq) {
-                break
+    let first_drift: f64 = 0.0
+    let last_drift: f64 = 0.0
+    for point in ring {
+        if out.len() >= 2 {
+            let count = out.len()
+            let dropped = forward_collinear_offset(
+                out[count - 2], out[count - 1], point, tolerance - last_drift,
+            )
+            if dropped is .Some(offset) {
+                out[count - 1] = point
+                last_drift += offset
+                if count == 2 {
+                    first_drift = last_drift
+                }
+                continue
             }
-            out.truncate(n - 1)
         }
-        out.push(p)
+        out.push(point)
+        last_drift = 0.0
     }
     let head: u64 = 0
-    while out.len() - head >= 3 {
-        let n = out.len()
-        if is_forward_collinear(out[n - 2], out[n - 1], out[head], tolerance_sq) {
-            out.truncate(n - 1)
-            continue
+    let close_drift: f64 = 0.0
+    if out.len() >= 3 {
+        let count = out.len()
+        let dropped = forward_collinear_offset(
+            out[count - 2], out[count - 1], out[0], tolerance - last_drift,
+        )
+        if dropped is .Some(offset) {
+            out.truncate(count - 1)
+            close_drift = last_drift + offset
         }
-        if is_forward_collinear(out[n - 1], out[head], out[head + 1], tolerance_sq) {
-            head += 1
-            continue
+    }
+    if out.len() >= 3 {
+        let count = out.len()
+        let base_drift = std.f64.max(close_drift, first_drift)
+        let dropped = forward_collinear_offset(
+            out[count - 1], out[0], out[1], tolerance - base_drift,
+        )
+        if dropped is .Some(_) {
+            head = 1
         }
-        break
     }
     head
 }
 
-/// Rejects collinear contours (`ring.len() >= 3`) and strips forward-collinear vertices into
-/// `simplified`, returning `.Some((head, tolerance))` for the active slice
-/// `simplified[head..simplified.len()]` when at least 3 vertices survive.
-priv fn prepare_ring_into(ring: [Point2], mut simplified: Vec<Point2>) -> Option<(u64, f64)> {
+/// Returns the coordinate-scaled collinearity tolerance for a closed contour (`ring.len() >= 3`),
+/// or `.None` when every vertex lies within that tolerance of the line through `ring[0]` and its
+/// farthest vertex.
+priv fn non_collinear_tolerance(ring: [Point2]) -> Option<f64> {
     let tolerance = collinear_tolerance(ring_max_coord(ring))
     if ring_is_collinear(ring, tolerance) {
         return .None
     }
-    let head = strip_collinear_into(ring, tolerance, mut simplified)
-    // Chained drops within tolerance can shrink a nearly collinear 4+-gon below 3 vertices.
-    if simplified.len() - head < 3 {
-        return .None
-    }
-    .Some((head, tolerance))
+    .Some(tolerance)
 }
 
 /// Compacts `ring[head..ring.len()]` in place, keeping `ring[head]` and dropping consecutive
 /// vertices (including the wrap-around tail against `ring[head]`) closer than `1e-5` px. Caller
-/// ensures `ring.len() - head >= 3`. Returns `true` when at least one vertex was removed. When at
-/// least 2 vertices survive, every consecutive pair (including wrap-around) has `!points_close`.
-priv fn dedup_close_in_place(mut ring: Vec<Point2>, head: u64) -> bool {
+/// ensures `ring.len() - head >= 3`. When at least 2 vertices survive, every consecutive pair
+/// (including wrap-around) has `!points_close`.
+priv fn dedup_close_in_place(mut ring: Vec<Point2>, head: u64) {
     let end = ring.len()
     let write = head + 1
     let read = head + 1
@@ -696,9 +741,7 @@ priv fn dedup_close_in_place(mut ring: Vec<Point2>, head: u64) -> bool {
     while write > head + 1 && points_close(ring[write - 1], first) {
         write -= 1
     }
-    let shrunk = write < end
     ring.truncate(write)
-    shrunk
 }
 
 /// Unit tangent, outward unit normal, and length of a deduplicated edge (`|b - a| >= 1e-5`) in
@@ -805,20 +848,19 @@ priv fn dilate_ring_into(
     emit_ring_segments(dilated.view_of(), mut segments)
 }
 
-/// Appends non-horizontal segments for each non-collinear contour after stripping
-/// forward-collinear vertices, rejecting collinear contours (and matching reversed retraced
-/// edges) before accumulation.
+/// Appends non-horizontal segments for each raw non-collinear contour without simplification, so
+/// exact retraces emit identical opposite edges that cancel bit-for-bit in the Q24.40 accumulator.
 priv fn emit_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
-    mut simplified: Vec<Point2>,
     mut segments: Vec<LineSegment>,
 ) {
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some((head, _)) = prepare_ring_into(ring, mut simplified) else { continue }
-        let end = simplified.len()
-        emit_ring_segments(simplified.view_of()[head..end], mut segments)
+        if non_collinear_tolerance(ring) is .None {
+            continue
+        }
+        emit_ring_segments(ring, mut segments)
     }
 }
 
@@ -827,18 +869,19 @@ priv fn emit_contours_into(
 /// non-horizontal edges to `segments`. Caller ensures `rx > 0.0` and `ry > 0.0` (widened from
 /// `f32`).
 ///
-/// Collinear contours are skipped unconditionally, and forward-collinear vertices are stripped
-/// before signed-area metrics so orientation and degeneracy checks are invariant under
-/// straight-edge subdivision and preserve every vertex of retraced paths. When total signed area
-/// falls within its rounding-error bound, every surviving contour is emitted undilated; otherwise
-/// any individual surviving contour within its own error bound (such as a symmetric bowtie or an
-/// exact retrace) is emitted undilated. `dedup_close_in_place` (`< 1e-5` px) runs only on the
-/// remaining contours selected for dilation, after both collinear stripping and the orientation and
-/// degeneracy signed-area checks, solely before `dilate_ring_into`, dropping any contour that
-/// collapses below 3 vertices or becomes collinear. Collapsed counters, thin arms, and narrow ink
-/// traps retain `|winding| >= 1` and stay filled while surviving lobes stay open. Because the
-/// analytic accumulator integrates signed winding, overlapping `|winding| >= 2` ribbons inside a
-/// partially covered pixel can slightly over-darken that pixel toward `255`.
+/// Collinear contours are skipped unconditionally, and orientation and degeneracy signed-area
+/// checks run on the raw (un-stripped, un-deduped) non-collinear contours via the edge-delta
+/// shoelace identity in `ring_metrics`, keeping the error bound independent of vertex count under
+/// straight-edge subdivision and preserving every vertex of retraced paths. When total signed area
+/// falls within its rounding-error bound, every non-collinear contour is emitted raw and undilated;
+/// otherwise any individual contour within its own error bound (such as a symmetric bowtie or an
+/// exact retrace) is emitted raw and undilated. Drift-bounded `strip_collinear_into` and
+/// `dedup_close_in_place` (`< 1e-5` px) run only on the remaining contours selected for dilation,
+/// solely before `dilate_ring_into`, skipping any contour that shrinks below 3 vertices or becomes
+/// collinear. Collapsed counters, thin arms, and narrow ink traps retain `|winding| >= 1` and stay
+/// filled while surviving lobes stay open. Because the analytic accumulator integrates signed
+/// winding, overlapping `|winding| >= 2` ribbons inside a partially covered pixel can slightly
+/// over-darken that pixel toward `255`.
 priv fn dilate_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
@@ -857,11 +900,10 @@ priv fn dilate_contours_into(
     let total_error: f64 = 0.0
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some((head, tolerance)) = prepare_ring_into(ring, mut simplified) else {
+        let .Some(tolerance) = non_collinear_tolerance(ring) else {
             continue
         }
-        let end = simplified.len()
-        let metrics = ring_metrics(simplified.view_of()[head..end], tolerance)
+        let metrics = ring_metrics(ring, tolerance)
         let (next_sum, next_comp) = neumaier_add(total_sum, total_comp, metrics.area2)
         total_sum = next_sum
         total_comp = next_comp
@@ -869,30 +911,33 @@ priv fn dilate_contours_into(
     }
     let total_area = total_sum + total_comp
     if std.f64.abs(total_area) <= total_error {
-        emit_contours_into(vertices, contours, mut simplified, mut segments)
+        emit_contours_into(vertices, contours, mut segments)
         return
     }
     let sign: f64 = if total_area > 0.0 { 1.0 } else { -1.0 }
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let .Some((head, tolerance)) = prepare_ring_into(ring, mut simplified) else {
+        let .Some(tolerance) = non_collinear_tolerance(ring) else {
             continue
         }
-        let end = simplified.len()
-        let metrics = ring_metrics(simplified.view_of()[head..end], tolerance)
+        let metrics = ring_metrics(ring, tolerance)
         if std.f64.abs(metrics.area2) <= metrics.area_error {
-            // Preserve symmetric bowties undilated and let retraced paths cancel to zero ink.
-            emit_ring_segments(simplified.view_of()[head..end], mut segments)
+            // Preserve symmetric bowties undilated and let raw retraced paths cancel to zero ink.
+            emit_ring_segments(ring, mut segments)
             continue
         }
-        if dedup_close_in_place(mut simplified, head) {
-            let compacted_end = simplified.len()
-            if compacted_end - head < 3
-                || ring_is_collinear(simplified.view_of()[head..compacted_end], tolerance) {
-                continue
-            }
+        let head = strip_collinear_into(ring, tolerance, mut simplified)
+        if simplified.len() - head < 3 {
+            continue
         }
+        dedup_close_in_place(mut simplified, head)
         let active_end = simplified.len()
+        let active_len = active_end - head
+        if active_len < 3
+            || (active_len < ring.len()
+                && ring_is_collinear(simplified.view_of()[head..active_end], tolerance)) {
+            continue
+        }
         dilate_ring_into(
             simplified.view_of()[head..active_end],
             rx,
@@ -961,7 +1006,7 @@ priv fn to_accum(value: f64) -> i64 {
 
 priv fn prepare_accum(mut accum: Vec<i64>, mut dirty_len: u64, needed: u64) {
     if dirty_len > 0 {
-        std.slice.fill(mut accum.slice_mut(0, dirty_len), 0i64)
+        std.slice.fill(mut accum.slice_mut(0, dirty_len), 0)
         dirty_len = 0
     }
     let current = accum.len()
@@ -969,7 +1014,7 @@ priv fn prepare_accum(mut accum: Vec<i64>, mut dirty_len: u64, needed: u64) {
         accum.reserve(needed - current)
         let index = current
         while index < needed {
-            accum.push(0i64)
+            accum.push(0)
             index += 1
         }
     }
@@ -1242,8 +1287,8 @@ priv fn raster_finish(mut accum: [i64], mut out: [u8], width: u64, height: u64) 
 }
 
 /// Closes the active contour on `rasterizer.sink`, dilates collected contours by `(rx, ry)` when
-/// both radii are strictly positive (widened from `f32`) or emits simplified non-collinear contours
-/// undilated otherwise, and rasterizes the resulting segments into `out`.
+/// both radii are strictly positive (widened from `f32`) or emits non-collinear contours undilated
+/// otherwise, and rasterizes the resulting segments into `out`.
 priv fn rasterize_collected_into(
     mut rasterizer: Rasterizer,
     rx: f64,
@@ -1271,7 +1316,6 @@ priv fn rasterize_collected_into(
         emit_contours_into(
             rasterizer.sink.vertices.view_of(),
             rasterizer.sink.contours.view_of(),
-            mut rasterizer.simplified,
             mut rasterizer.segments,
         )
     }

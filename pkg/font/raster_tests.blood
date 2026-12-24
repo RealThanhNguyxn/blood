@@ -198,6 +198,19 @@ priv fn push_repeated_points(
     }
 }
 
+/// Euclidean distance from `point` to the non-degenerate segment `start -> end`.
+priv fn point_to_segment_distance(point: Point2, start: Point2, end: Point2) -> f64 {
+    let edge_x = end.x - start.x
+    let edge_y = end.y - start.y
+    let length_sq = edge_x * edge_x + edge_y * edge_y
+    let offset_x = point.x - start.x
+    let offset_y = point.y - start.y
+    let parameter = std.f64.clamp((offset_x * edge_x + offset_y * edge_y) / length_sq, 0.0, 1.0)
+    let delta_x = offset_x - parameter * edge_x
+    let delta_y = offset_y - parameter * edge_y
+    std.f64.sqrt(delta_x * delta_x + delta_y * delta_y)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn exercise_raster_atlas_zero_alloc(
     mut rasterizer: Rasterizer,
@@ -436,16 +449,22 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     assert span.start == 0
     assert span.end == 5
     assert rasterizer.sink.vertices.len() == 5
-    let simplified: Vec<Point2> = []
-    let .Some((head, _)) = prepare_ring_into(
-        rasterizer.sink.vertices.view_of()[span.start.to_u64()..span.end.to_u64()],
-        mut simplified,
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    let .Some(tolerance) = non_collinear_tolerance(
+        rasterizer.sink.vertices.view_of()[start..end],
     ) else {
         assert false
         return
     }
+    let simplified: Vec<Point2> = []
+    let head = strip_collinear_into(
+        rasterizer.sink.vertices.view_of()[start..end],
+        tolerance,
+        mut simplified,
+    )
     assert simplified.len() - head == 5
-    assert dedup_close_in_place(mut simplified, head)
+    dedup_close_in_place(mut simplified, head)
     assert simplified.len() - head == 3
 
     // Exceeding remaining MAX_SEGMENTS in cubic_to fails immediately without pushing.
@@ -908,13 +927,14 @@ test "keeps smoothing orientation and area error invariant under heavy edge subd
     assert subdivided_mask == base_mask
 }
 
-test "strips near-corner collinear subdivisions before dedup when smoothing" {
+test "keeps subdivided retraced L contours at zero ink when smoothing" {
     let rasterizer = Rasterizer.new()
     let out: Vec<u8> = []
     let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
 
     // 16,384 upem at 0.15625 ppem: 1 font unit = 5 / 524,288 (~9.5367e-6 px < 1e-5 px).
-    // Stripping collinear subdivisions before dedup keeps the exact corner of the retraced L.
+    // Raw-contour ring_metrics sees zero signed area and emits each retraced L undilated (without
+    // stripping, dedup, or dilation).
     let small_glyphs: Vec<Vec<u8>> = []
     small_glyphs.push(simple_glyph(
         [32_000, 1024, 1024, 1024],
@@ -1034,6 +1054,145 @@ test "checks signed area before near-duplicate dedup on retraced step contours" 
         assert pixel_at(out.view_of(), paired_placed, 0, 0) == 0
         assert pixel_at(out.view_of(), paired_placed, 0, -1) == 0
         assert ink_sum(out.view_of()) == square_ink
+    }
+}
+
+test "checks signed area before collinear stripping on retraced curved contours" {
+    // 1,024 upem at 16 ppem with 3 nested COMP_XY_SCALE compounds (X = 16384 = 1.0; Y = 1, 1, 32):
+    // Y scale is (1/16384) * (1/16384) * (32/16384) * (16/1024) = 2^-43 px/unit. The 32-point
+    // retraced parabola-plus-tangent-line has exact zero signed area; greedy collinear stripping
+    // before ring_metrics would turn it into a 3-vertex triangle exceeding area_error.
+    let x_values: Vec<i16> = Vec.with_capacity(32)
+    let y_values: Vec<i16> = Vec.with_capacity(32)
+    let on_curve: Vec<u8> = Vec.with_capacity(32)
+    let forward: Vec<Point2> = Vec.with_capacity(17)
+    let y_scale: f64 = 1.0 / (1u64 << 43).to_f64()
+    let step: i16 = 0
+    while step <= 16 {
+        let x_raw: i16 = 8 * step
+        let y_raw: i16 = if step <= 9 { step * step } else { 18 * step - 81 }
+        x_values.push(x_raw)
+        y_values.push(-y_raw)
+        on_curve.push(1)
+        forward.push(Point2 { x: x_raw.to_f64() / 64.0, y: y_raw.to_f64() * y_scale })
+        step += 1
+    }
+    let back_index: u64 = 15
+    while back_index >= 1 {
+        let x_raw = x_values[back_index]
+        let y_raw = y_values[back_index]
+        x_values.push(x_raw)
+        y_values.push(y_raw)
+        on_curve.push(1)
+        back_index -= 1
+    }
+    assert x_values.len() == 32
+
+    let glyphs: Vec<Vec<u8>> = []
+    glyphs.push(simple_glyph(x_values.view_of(), y_values.view_of(), on_curve.view_of()))
+    let y_scales: [u16; 3] = [1, 1, 32]
+    let child_id: u16 = 0
+    for y_scale_raw in y_scales {
+        let scaled = comp_header()
+        push_comp_xy(mut scaled, COMP_XY_SCALE, child_id, 0, 0, .Byte)
+        scaled.push_u16_be(16_384)
+        scaled.push_u16_be(y_scale_raw)
+        glyphs.push(scaled.into_vec())
+        child_id += 1
+    }
+    glyphs.push(rect_glyph(0, 0, 1024, 1024))
+    // Pair glyph 3 with a disjoint [0, 1024]^2 square shifted to x = 2048 (32 px) so total signed
+    // area is non-zero and the per-contour degeneracy check in the second pass runs.
+    let paired_compound = comp_header()
+    push_comp_xy(mut paired_compound, COMP_MORE, 3, 0, 0, .Byte)
+    push_comp_xy(mut paired_compound, 0, 4, 2048, 0, .Word)
+    glyphs.push(paired_compound.into_vec())
+    let square_compound = comp_header()
+    push_comp_xy(mut square_compound, 0, 4, 2048, 0, .Word)
+    glyphs.push(square_compound.into_vec())
+
+    let raw_bytes = font_from_glyphs(glyphs, 1024)
+    let face = Face.from_bytes(raw_bytes.view_of())?
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let square_out: Vec<u8> = []
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+    let modes: [RenderingMode; 2] = [.Crisp, .Smoothed]
+    let check_x_values: [i32; 4] = [-1, 0, 1, 2]
+    let check_y_values: [i32; 2] = [-1, 0]
+    for mode in modes {
+        let options = Rasterizer.Options { pixels_per_em: 16.0, mode }
+        out.clear()
+        out.push_bytes(SENTINEL[0..5])
+        let placed = rasterizer.rasterize_into(face, GlyphId.from_u16(3), options, mut out)?
+        assert placed == zero
+        assert out.is_empty()
+
+        let _ = rasterizer.rasterize_into(face, GlyphId.from_u16(6), options, mut square_out)?
+        let square_ink = ink_sum(square_out.view_of())
+        assert square_ink > 0
+        let paired_placed = rasterizer.rasterize_into(face, GlyphId.from_u16(5), options, mut out)?
+        for world_y in check_y_values {
+            for world_x in check_x_values {
+                assert pixel_at(out.view_of(), paired_placed, world_x, world_y) == 0
+            }
+        }
+        assert ink_sum(out.view_of()) == square_ink
+    }
+
+    // Drift-bounded strip_collinear_into keeps the 17-point forward half (closed back to (0, 0))
+    // above 2 vertices and keeps every input point within tolerance of the surviving polyline.
+    let simplified: Vec<Point2> = []
+    let head = strip_collinear_into(forward.view_of(), COLLINEAR_MIN_TOLERANCE, mut simplified)
+    let active_end = simplified.len()
+    assert active_end - head > 2
+    assert simplified[head].x == 0.0
+    assert simplified[head].y == 0.0
+    assert simplified[active_end - 1].x == 2.0
+    for point in forward.view_of() {
+        let best_distance = point_to_segment_distance(
+            point, simplified[head], simplified[head + 1],
+        )
+        let segment_index = head + 1
+        while segment_index + 1 < active_end {
+            let distance = point_to_segment_distance(
+                point, simplified[segment_index], simplified[segment_index + 1],
+            )
+            best_distance = std.f64.min(best_distance, distance)
+            segment_index += 1
+        }
+        assert best_distance <= COLLINEAR_MIN_TOLERANCE * 1.01
+    }
+
+    // On a positive-area contour with collinear subdivisions < 1e-5 px from corners (including at
+    // the contour start), strip_collinear_into preserves the exact corners before dedup runs.
+    let corner_ring: [Point2; 7] = [
+        Point2 { x: 0.0, y: 1.0e-6 },
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 4.0 - 1.0e-6, y: 0.0 },
+        Point2 { x: 4.0, y: 0.0 },
+        Point2 { x: 4.0, y: 1.0e-6 },
+        Point2 { x: 4.0, y: 4.0 },
+        Point2 { x: 0.0, y: 4.0 },
+    ]
+    let .Some(corner_tolerance) = non_collinear_tolerance(corner_ring[0..7]) else {
+        assert false
+        return
+    }
+    let corner_metrics = ring_metrics(corner_ring[0..7], corner_tolerance)
+    assert corner_metrics.area2 > corner_metrics.area_error
+    let corner_head = strip_collinear_into(corner_ring[0..7], corner_tolerance, mut simplified)
+    assert simplified.len() - corner_head == 4
+    dedup_close_in_place(mut simplified, corner_head)
+    assert simplified.len() - corner_head == 4
+    let expected_corners: [(f64, f64); 4] = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]
+    let corner_index: u64 = 0
+    while corner_index < 4 {
+        let actual = simplified[corner_head + corner_index]
+        let (expected_x, expected_y) = expected_corners[corner_index]
+        assert actual.x == expected_x
+        assert actual.y == expected_y
+        corner_index += 1
     }
 }
 

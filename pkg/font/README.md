@@ -87,10 +87,11 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   quadratic and cubic `OutlineSink` curves with Wang's formula (`0.1` px tolerance) and
   bounds-preserving de Casteljau evaluation in `f64` Y-down pixel space (preserving subpixel phase,
   constant axes, and flattening accuracy up to `MAX_OUTLINE_COORDINATE`). In both `.Crisp` and
-  `.Smoothed`, closed contours keep all non-identical consecutive points, collinear contours
-  (within a coordinate-scaled tolerance) are skipped unconditionally, and forward-collinear vertices
-  are stripped in `O(n)` time before accumulation (also skipping nearly collinear contours that
-  shrink below 3 vertices), matching reversed retraced edges before accumulation. Surviving
+  `.Smoothed`, closed contours keep all non-identical consecutive points and skip collinear contours
+  (within a coordinate-scaled tolerance) unconditionally. Undilated paths (`.Crisp`, `>= 48` ppem,
+  zero-radius, the zero-total-area fallback, and per-contour zero-area rings) emit raw flattened
+  vertices directly with no lossy simplification, so exact retraces emit identical opposite edges
+  that cancel bit-for-bit in the Q24.40 `i64` accumulator. Surviving
   segments are shifted by the integer bitmap origin and stay in `f64` (no narrowing to `f32`),
   accumulating signed trapezoidal area into a reusable Q24.40 signed `i64` fixed-point grid (exact,
   associative addition so opposite edges cancel bit-for-bit regardless of order or winding depth),
@@ -105,14 +106,16 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
   stem darkening. `.Smoothed` (default) applies clean-room parametric geometric outline dilation in
   `f64` when both per-side radii are positive, using a winding-number-preserving offset (Chen and
   McMains 2005) in isotropic `(x / rx, y / ry)` space oriented by the glyph's compensated global
-  signed-area winding. Orientation and degeneracy signed-area checks run on the collinear-stripped
-  contours first (so area checks stay invariant under straight-edge subdivision, and zero-area and
-  retraced contours are emitted undilated without losing vertices). When total signed area falls
-  within its rounding-error bound, every surviving contour is emitted undilated; otherwise any
-  individual surviving contour within its own error bound (such as a symmetric bowtie or an exact
-  retrace) is emitted undilated. Near-duplicate (`< 1e-5` px) vertices are deduplicated only on the
-  remaining contours selected for dilation, skipping any contour that shrinks below 3 vertices or
-  becomes collinear. Dilation expands outer contours and shrinks opposite-winding holes with one
+  signed-area winding. Orientation and degeneracy signed-area checks run on the raw (un-stripped,
+  un-deduped) non-collinear contours using the edge-delta shoelace identity (`px * dy - py * dx`),
+  keeping the rounding-error bound independent of vertex count under straight-edge subdivision. When
+  total signed area falls within its rounding-error bound, every non-collinear contour is emitted
+  raw and undilated; otherwise any individual contour within its own error bound (such as a
+  symmetric bowtie or exact retrace) is emitted raw and undilated. Drift-bounded forward-collinear
+  stripping (keeping every dropped vertex within the contour's collinearity tolerance of its
+  surviving chord, up to `f64` rounding) and near-duplicate (`< 1e-5` px) deduplication run only on
+  the remaining contours selected for dilation, skipping any contour that shrinks below 3 vertices
+  or becomes collinear. Dilation expands outer contours and shrinks opposite-winding holes with one
   rule: convex corners use miters up to `1.5` (otherwise a clamped 3-vertex fan along the
   cancellation-free tangent-difference bisector), and concave corners use a single trimmed miter
   when the trim fits within half of each incident edge (with `1 + dot >= 0.05`) or a 3-vertex
