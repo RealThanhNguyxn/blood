@@ -445,7 +445,7 @@ pub fn ShmMap.load_u32_le(m: ShmMap, at: u64) -> u32 {
 /// `copy_out` (ascending acquire loads, no pin), returning `dst.len()` or `0`
 /// when outside the map.
 @inline
-priv fn shm_copy_out(m: ShmMap, at: u64, mut dst: [u8]) -> u64 {
+priv fn shm_map_copy_out(m: ShmMap, at: u64, mut dst: [u8]) -> u64 {
     match m {
         .ReadOnly { map, .. } => map.copy_out(at, mut dst),
         .ReadWrite { map, .. } => map.copy_out(at, mut dst),
