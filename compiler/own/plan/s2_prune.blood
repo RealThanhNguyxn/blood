@@ -2,17 +2,23 @@
 /// pruning (`plan_s2_prune_scope_ends`) for `plan.blood`.
 namespace blood.own;
 
+/// Whether `s2_eval_drops` prunes conflicting S2 markers / no-free value drops, or checks
+/// whether projected-drop group heads may be promoted to a single whole-slot drop.
+@derive(Copy, Eq)
+priv enum S2EvalMode { Prune, Coalesce }
+
 /// Read-only drop metadata and per-block liveness tables shared by `s2_prune_bucket` and
 /// `s2_drop_conflicts` while pruning one block in `s2_prune_blocks`.
 @derive(Copy)
 priv struct S2PruneCtx {
     drops: view Vec<blood.cfg.Drop>
     is_cand: view Vec<bool>
-    no_free_value: view Vec<bool>
+    priv value_cand: view Vec<bool>
     slot_to_bit: view Vec<u32>
     reg_before: view Vec<u64>
     slot_before: view Vec<u64>
     dims: S2LiveDims
+    priv mode: S2EvalMode
 }
 
 /// Whether ending `slot` where registers live at row `rrow` of `pctx.reg_before` and slots live at
@@ -214,12 +220,23 @@ priv fn s2_prune_bucket(
         // `Uninit`, so a later read or `VbCapMap` touch of it conflicts; a projected value drop
         // leaves the slot `Init`, and a later read of a sibling field is no use of the dropped place.
         if pctx.is_cand[di] && keep[di] {
-            if s2_drop_conflicts(pctx, pctx.drops[di].slot, !pctx.no_free_value[di] || whole, row, scratch, rloans, sloans) {
+            let conflicts = match pctx.mode {
+                .Prune => s2_drop_conflicts(pctx, pctx.drops[di].slot, !pctx.value_cand[di] || whole, row, scratch, rloans, sloans)
+                .Coalesce => {
+                    // `slot_before[row]` is live past the entire bucket (excluding this slot's own
+                    // sibling projected drops in the same bucket, which the whole drop replaces).
+                    // `scratch` still carries every later projected drop of other slots `h != slot`
+                    // in this bucket for the `sloans` check inside `s2_drop_conflicts`.
+                    let read_after = swords > 0 && s2_bit_has(pctx.slot_before, swords, row, su)
+                    read_after || s2_drop_conflicts(pctx, pctx.drops[di].slot, false, row, scratch, rloans, sloans)
+                }
+            }
+            if conflicts {
                 keep[di] = false
                 pruned = true
             }
         }
-        if keep[di] && !whole && su < ns { s2_bit_set(mut scratch, swords, 0, su) }
+        if (pctx.mode is .Coalesce || keep[di]) && !whole && su < ns { s2_bit_set(mut scratch, swords, 0, su) }
     }
     pruned
 }
@@ -310,7 +327,10 @@ priv fn s2_mark_term_reg(term: blood.cfg.Term, dims: S2LiveDims, row: u64, mut b
 /// of its slot where it runs) by emission point, preserving `drops` emission order (`drops` is
 /// already in `plan_unwind_order`, and `emit_bir` writes a point's drops in that order). Prunes
 /// unplaced candidates in `keep` and marks blocks containing at least one candidate drop.
-priv fn s2_build_drop_buckets(g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, no_free_value: Vec<bool>, mut keep: Vec<bool>, mut pruned_any: bool) -> S2DropBuckets {
+priv fn s2_build_drop_buckets(
+    g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, mode: S2EvalMode, value_cand: Vec<bool>,
+    mut keep: Vec<bool>, mut pruned_any: bool,
+) -> S2DropBuckets {
     let nb = g.blocks.rows.len()
     let nops = g.ops.rows.len()
     let is_cand = Vec.filled(drops.len(), false)
@@ -324,12 +344,21 @@ priv fn s2_build_drop_buckets(g: blood.cfg.Cfg, drops: Vec<blood.cfg.Drop>, no_f
     let block_has_scope = Vec.filled(nb, false)
     for di in 0..drops.len() {
         let d = drops[di]
-        let cand = d.kind is blood.cfg.DropKind.ScopeEnd || no_free_value[di]
+        let cand = match mode {
+            .Prune => d.kind is .ScopeEnd || value_cand[di]
+            .Coalesce => value_cand[di]
+        }
         if !cand && d.steps.len() == 0 { continue }
         let placed = match d.at {
-            blood.cfg.Point.BeforeOp => true
-            blood.cfg.Point.AfterOp => !cand || no_free_value[di]
-            blood.cfg.Point.BlockEntry { block } | blood.cfg.Point.BeforeTerm { block } => (!cand || no_free_value[di]) && blood.Ordinal.index(block) < nb
+            .BeforeOp(op) => match mode {
+                .Prune => true
+                .Coalesce => blood.Ordinal.index(op) < nops
+            }
+            .AfterOp(op) => match mode {
+                .Prune => !cand || value_cand[di]
+                .Coalesce => blood.Ordinal.index(op) < nops
+            }
+            .BlockEntry(block) | .BeforeTerm(block) => (!cand || value_cand[di]) && blood.Ordinal.index(block) < nb
         }
         if !placed {
             if cand { keep[di] = false; pruned_any = true }
@@ -493,10 +522,11 @@ priv fn s2_solve_entry_loans(
 /// Read-only solved liveness, entry-loan, and drop-bucket inputs for `s2_prune_blocks`.
 @derive(Copy)
 priv struct S2PruneData {
-    no_free_value: view Vec<bool>
+    priv value_cand: view Vec<bool>
     buckets: view S2DropBuckets
     live: view S2Liveness
     entry: view S2EntryLoans
+    priv mode: S2EvalMode
 }
 
 /// Prunes candidate drops across blocks containing at least one candidate: drops all candidates in
@@ -552,7 +582,11 @@ priv fn s2_prune_blocks(
         let erow = 2 * blen + 1
         s2_row_store(mut state.reg_before, dims.rwords, erow, state.rlive)
         s2_row_store(mut state.slot_before, dims.swords, erow, state.slive)
-        let pctx = S2PruneCtx { drops: sctx.drops, is_cand: buckets.is_cand, no_free_value: data.no_free_value, slot_to_bit: ctx.slot_to_bit, reg_before: state.reg_before, slot_before: state.slot_before, dims }
+        let pctx = S2PruneCtx {
+            drops: sctx.drops, is_cand: buckets.is_cand, value_cand: data.value_cand,
+            slot_to_bit: ctx.slot_to_bit, reg_before: state.reg_before,
+            slot_before: state.slot_before, dims, mode: data.mode,
+        }
         let scratch = Vec.filled(dims.swords, 0u64)
         s2_tab_load(mut rloans, data.entry.entry_r[bi])
         s2_tab_load(mut sloans, data.entry.entry_s[bi])
@@ -569,6 +603,75 @@ priv fn s2_prune_blocks(
         if s2_prune_bucket(pctx, buckets.term_drops[bi], 2 * blen, mut keep, mut scratch, rloans, sloans) { pruned_any = true }
     }
     pruned_any
+}
+
+/// Shared S2 loan/liveness/drop analysis for `plan_s2_prune_scope_ends` (`.Prune`: return each
+/// drop's final keep flag and whether any was pruned) and `plan_s2_coalesce_allowed`
+/// (`.Coalesce`: check each `value_cand` group head against later slot reads, projected drops,
+/// inout loan attribution, and `VbCapMap` capture touches). Prunes unplaced candidates by
+/// clearing `keep`.
+priv fn s2_eval_drops(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, memo: compiler.AbiMemo,
+    mode: S2EvalMode, tracked_slots: Vec<bool>, value_cand: Vec<bool>,
+    drops: Vec<blood.cfg.Drop>, mut types: PlanTypeCache,
+) -> (Vec<bool>, bool) {
+    let ns = env.header.slots.len()
+    let lim = if tracked_slots.len() < ns { tracked_slots.len() } else { ns }
+    let any_tracked = for si in 0..lim { if tracked_slots[si] { break true } } else { false }
+    if !any_tracked { return (Vec.filled(drops.len(), mode is .Prune), false) }
+    let s2_slots: Vec<u32> = []
+    let slot_to_bit = Vec.filled(ns, std.u32.MAX)
+    for si in 0..lim {
+        if tracked_slots[si] {
+            slot_to_bit[si] = s2_slots.len().to_u32()
+            s2_slots.push(si.to_u32())
+        }
+    }
+    let ns2 = s2_slots.len()
+    let nb = g.blocks.rows.len()
+    // Registers past `g.temps` (`Op.Bind`'s `bind_reg` and other `layout.extra` expansions) carry
+    // loans too, so every per-register table spans `p.temps.flags`, as `emit_bir_core` does.
+    let nt = if p.temps.flags.len() > g.temps.rows.len() { p.temps.flags.len() } else { g.temps.rows.len() }
+    let twords = (ns2 + 63) / 64
+    let rwords = if nt == 0 { 0u64 } else { (nt + 63) / 64 }
+    let swords = if ns == 0 { 0u64 } else { (ns + 63) / 64 }
+    let succ_off: Vec<u32> = Vec.with_capacity(nb + 1)
+    let succ_ids: Vec<u32> = Vec.with_capacity(nb * 2)
+    for bi in 0..nb {
+        succ_off.push(succ_ids.len().to_u32())
+        for to in blood.cfg.term_targets(g.blocks.rows[bi].term) { succ_ids.push(blood.Ordinal.index(to).to_u32()) }
+    }
+    succ_off.push(succ_ids.len().to_u32())
+    let base_tb = std.mem.take(mut types.borrow_types) ?? blood.prove.own_borrow_types(env.module, memo)
+    let rt_roots = s2_rt_borrow_roots(g, env, p)
+    let (tb, has_handle, restored_tb) = if rt_roots.len() == 0 {
+        let empty_hh: Vec<bool> = []
+        (move base_tb, move empty_hh, false)
+    } else {
+        let ext = blood.prove.own_borrow_types_extend(env.module, memo, base_tb, rt_roots)
+        let hh = blood.prove.own_rt_handle_types(env.module, memo, base_tb, rt_roots)
+        types.borrow_types = .Some(move base_tb)
+        (move ext, move hh, true)
+    }
+    let (cap_off, cap_touches) = s2_stack_closure_call_touches(g, env, p, memo, tb, succ_off, succ_ids)
+    let keep = Vec.filled(drops.len(), true)
+    let pruned_any = false
+    let buckets = s2_build_drop_buckets(g, drops, mode, value_cand, mut keep, mut pruned_any)
+    let dims = S2LiveDims { nt, rwords, ns, swords }
+    let bufs = S2OpBufs { regs: [], slots: [] }
+    let sctx = S2LiveStepCtx { g, env, cap_off, cap_touches, drops, before_off: buckets.before_off, before_ids: buckets.before_ids, after_off: buckets.after_off, after_ids: buckets.after_ids, dims }
+    let live = s2_compute_liveness(sctx, succ_off, succ_ids, buckets, mut bufs)
+    let vn = blood.prove.own_value_nominal_types(env.module, memo)
+    let rloans = s2_tab_new(nt, twords)
+    let sloans = s2_tab_new(ns, twords)
+    let ctx = S2XferCtx { g, env, p, memo, tb, has_handle, vn, slot_to_bit, cap_off, cap_touches }
+    let entry = s2_solve_entry_loans(ctx, succ_off, succ_ids, dims, live, mut rloans, mut sloans)
+    let data = S2PruneData { value_cand, buckets, live, entry, mode }
+    if s2_prune_blocks(ctx, sctx, data, mut keep, mut bufs, mut rloans, mut sloans) {
+        pruned_any = true
+    }
+    if !restored_tb { types.borrow_types = .Some(move tb) }
+    (keep, pruned_any)
 }
 
 /// Prunes any `DropKind.ScopeEnd` marker that would violate `verify_bir_own`'s summary-less
@@ -614,57 +717,7 @@ priv fn plan_s2_prune_scope_ends(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: b
     }
     let has_scope_drop = for di in 0..acts.drops.len() { if acts.drops[di].kind is blood.cfg.DropKind.ScopeEnd || no_free_value[di] { break true } } else { false }
     if !has_scope_drop { return s2_marked }
-    let s2_slots: Vec<u32> = []
-    let slot_to_bit = Vec.filled(ns, std.u32.MAX)
-    for si in 0..lim {
-        if s2_lenders[si] {
-            slot_to_bit[si] = s2_slots.len().to_u32()
-            s2_slots.push(si.to_u32())
-        }
-    }
-    let ns2 = s2_slots.len()
-    let nb = g.blocks.rows.len()
-    // Registers past `g.temps` (`Op.Bind`'s `bind_reg` and other `layout.extra` expansions) carry
-    // loans too, so every per-register table spans `p.temps.flags`, as `emit_bir_core` does.
-    let nt = if p.temps.flags.len() > g.temps.rows.len() { p.temps.flags.len() } else { g.temps.rows.len() }
-    let twords = (ns2 + 63) / 64
-    let rwords = if nt == 0 { 0u64 } else { (nt + 63) / 64 }
-    let swords = if ns == 0 { 0u64 } else { (ns + 63) / 64 }
-    let succ_off: Vec<u32> = Vec.with_capacity(nb + 1)
-    let succ_ids: Vec<u32> = Vec.with_capacity(nb * 2)
-    for bi in 0..nb {
-        succ_off.push(succ_ids.len().to_u32())
-        for to in blood.cfg.term_targets(g.blocks.rows[bi].term) { succ_ids.push(blood.Ordinal.index(to).to_u32()) }
-    }
-    succ_off.push(succ_ids.len().to_u32())
-    let base_tb = std.mem.take(mut types.borrow_types) ?? blood.prove.own_borrow_types(env.module, memo)
-    let rt_roots = s2_rt_borrow_roots(g, env, p)
-    let (tb, has_handle, restored_tb) = if rt_roots.len() == 0 {
-        let empty_hh: Vec<bool> = []
-        (move base_tb, move empty_hh, false)
-    } else {
-        let ext = blood.prove.own_borrow_types_extend(env.module, memo, base_tb, rt_roots)
-        let hh = blood.prove.own_rt_handle_types(env.module, memo, base_tb, rt_roots)
-        types.borrow_types = Option.Some(move base_tb)
-        (move ext, move hh, true)
-    }
-    let (cap_off, cap_touches) = s2_stack_closure_call_touches(g, env, p, memo, tb, succ_off, succ_ids)
-    let keep = Vec.filled(acts.drops.len(), true)
-    let pruned_any = false
-    let buckets = s2_build_drop_buckets(g, acts.drops, no_free_value, mut keep, mut pruned_any)
-    let dims = S2LiveDims { nt, rwords, ns, swords }
-    let bufs = S2OpBufs { regs: [], slots: [] }
-    let sctx = S2LiveStepCtx { g, env, cap_off, cap_touches, drops: acts.drops, before_off: buckets.before_off, before_ids: buckets.before_ids, after_off: buckets.after_off, after_ids: buckets.after_ids, dims }
-    let live = s2_compute_liveness(sctx, succ_off, succ_ids, buckets, mut bufs)
-    let vn = blood.prove.own_value_nominal_types(env.module, memo)
-    let rloans = s2_tab_new(nt, twords)
-    let sloans = s2_tab_new(ns, twords)
-    let ctx = S2XferCtx { g, env, p, memo, tb, has_handle, vn, slot_to_bit, cap_off, cap_touches }
-    let entry = s2_solve_entry_loans(ctx, succ_off, succ_ids, dims, live, mut rloans, mut sloans)
-    let data = S2PruneData { no_free_value, buckets, live, entry }
-    if s2_prune_blocks(ctx, sctx, data, mut keep, mut bufs, mut rloans, mut sloans) {
-        pruned_any = true
-    }
+    let (keep, pruned_any) = s2_eval_drops(g, env, p, memo, .Prune, s2_lenders, no_free_value, acts.drops, mut types)
     if pruned_any {
         let has_unknown = acts.unknown.len() > 0
         let new_drops: Vec<blood.cfg.Drop> = Vec.with_capacity(acts.drops.len())
@@ -678,11 +731,23 @@ priv fn plan_s2_prune_scope_ends(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: b
         acts.drops = new_drops
         acts.unknown = new_unknown
     }
-    if !restored_tb { types.borrow_types = Option.Some(move tb) }
     for d in acts.drops {
         if d.kind is blood.cfg.DropKind.ScopeEnd && d.slot.to_u64() < ns {
             s2_marked[d.slot.to_u64()] = true
         }
     }
     s2_marked
+}
+
+/// Whether each projected-drop group head in `heads` may be promoted to a whole-slot drop:
+/// `plan_slots` calls this after `plan_boundary_kinds` and `plan_whole_enum_drops`, only when at
+/// least one full-coverage multi-leaf candidate head exists, reusing `types.borrow_types`.
+/// Heads vetoed here keep their projected drops.
+priv fn plan_s2_coalesce_allowed(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan, memo: compiler.AbiMemo,
+    tracked_slots: Vec<bool>, heads: Vec<bool>, drops: Vec<blood.cfg.Drop>,
+    mut types: PlanTypeCache,
+) -> Vec<bool> {
+    let (keep, _) = s2_eval_drops(g, env, p, memo, .Coalesce, tracked_slots, heads, drops, mut types)
+    [heads[di] && keep[di] for di in 0..drops.len()]
 }
