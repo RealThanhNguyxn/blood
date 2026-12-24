@@ -808,7 +808,9 @@ priv fn push_highlighted_block(mut out: Vec<StyledLine>, src: str, w: u64) {
     let hl = highlight_blood(src)
     let count = if src.ends_with("\n") && hl.len() > 0 { hl.len() - 1 } else { hl.len() }
     for i in 0..count {
-        out.push(crop_line(sanitize_styled_line(hl[i], true), w))
+        for wrapped in wrap_styled_line(sanitize_styled_line(hl[i], true), w) {
+            out.push(crop_line(wrapped, w))
+        }
     }
 }
 
@@ -1038,10 +1040,10 @@ priv fn push_report_sections(mut out: Vec<StyledLine>, sections: Vec<ReportSecti
                 push_report_heading(mut out, heading, w)
                 for raw in lines {
                     let clean = clean_inline(raw)
-                    let row = StyledLine.empty()
-                    row.push_plain("  ")
-                    row.push_line(sanitize_styled_line(highlight_blood_inline(clean, false, .Txt), true))
-                    out.push(crop_line(row, w))
+                    let prefix = StyledLine.empty()
+                    prefix.push_plain("  ")
+                    let body = sanitize_styled_line(highlight_blood_inline(clean, false, .Txt), true)
+                    push_indented_wrapped(mut out, move prefix, 4, move body, w)
                 }
             }
             .Verbatim { heading, lines } => {
