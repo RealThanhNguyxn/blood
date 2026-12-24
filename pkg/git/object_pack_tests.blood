@@ -179,8 +179,8 @@ test "Set.read_at rechecks max_object_bytes on cached blobs, delta bases, and de
     provide { std.sys.SystemFs } {
         let base_a = Vec.filled(300, 0x61)
         let delta_a = make_copy_delta(300, 100)
-        let oid_base_a = Oid.from_sha1([0x11u8; 20])
-        let oid_delta_a = Oid.from_sha1([0x22u8; 20])
+        let oid_base_a = Oid.from_sha1([0x11; 20])
+        let oid_delta_a = Oid.from_sha1([0x22; 20])
         let (idx_a, pack_a) = build_delta_pack(oid_base_a, oid_delta_a, base_a.view_of(), delta_a.view_of())
         let ps = git.pack.Set.empty(.Sha1)
         ps.add_memory(idx_a.view_of(), pack_a.view_of())?
@@ -208,8 +208,8 @@ test "Set.read_at rechecks max_object_bytes on cached blobs, delta bases, and de
         let payload_b = Vec.filled(100, 0x63)
         let delta_b = make_insert_delta(20, payload_b.view_of())
         assert delta_b.len() == 103
-        let oid_base_b = Oid.from_sha1([0x33u8; 20])
-        let oid_delta_b = Oid.from_sha1([0x44u8; 20])
+        let oid_base_b = Oid.from_sha1([0x33; 20])
+        let oid_delta_b = Oid.from_sha1([0x44; 20])
         let (idx_b, pack_b) = build_delta_pack(oid_base_b, oid_delta_b, base_b.view_of(), delta_b.view_of())
         ps.add_memory(idx_b.view_of(), pack_b.view_of())?
         assert ps.read(oid_base_b)?.data.len() == 20
