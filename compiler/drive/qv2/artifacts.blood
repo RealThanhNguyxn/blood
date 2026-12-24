@@ -992,8 +992,8 @@ priv fn qv2_check_pgo_use_build_collisions(
         if target.is_apple() && blood.drive_core.link_is_image(kind) {
             qv2_check_pgo_use_output_collision("dSYM companion", "${dest}.dSYM", orig_path, snap_path, loaded_sidecar)?
         }
-        if target.is_windows() {
-            if !blood.drive_core.win_ld_flags_has_pdb(ld_flags.clone()) {
+        if target.is_coff() {
+            if blood.drive_core.WinPdbMode.for_profile(target.profile(), ld_flags.clone()) is .Managed {
                 let pdb = blood.drive_core.windows_pdb_path(dest, dest, kind)
                 qv2_check_pgo_use_output_collision("PDB companion", pdb, orig_path, snap_path, loaded_sidecar)?
             }
