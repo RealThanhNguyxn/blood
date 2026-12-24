@@ -12,6 +12,7 @@ priv struct JsonSchemaContext {
     priv op_name: str,
     priv value_def: std.meta.Def,
     priv number_def: std.meta.Def,
+    priv bad_def: std.meta.Def,
     priv parse_fn: std.meta.Def,
     priv empty_fn: std.meta.Def,
     priv set_fn: std.meta.Def,
@@ -32,6 +33,7 @@ priv fn json_schema_context(s: std.meta.Schema) -> JsonSchemaContext fails { std
         op_name: fns[0].name.clone(),
         value_def: std.meta.declared_use(s, "std.json.Value")?,
         number_def: std.meta.declared_use(s, "std.json.Number")?,
+        bad_def: std.meta.declared_use(s, "std.json.Bad")?,
         parse_fn: std.meta.declared_use(s, "std.json.Value.parse")?,
         empty_fn: std.meta.declared_use(s, "std.json.internal.schema_empty")?,
         set_fn: std.meta.declared_use(s, "std.json.internal.schema_set")?,
@@ -96,7 +98,7 @@ priv fn json_schema_refuse_cycle(
     let visited_defs = std.buf.filled<u8>(s.defs.len(), 0u8)
     let visited_types = std.buf.filled<u8>(s.types.len(), 0u8)
     let target_id = s.target.id
-    while work.len() > 0 {
+    loop {
         let ty = try { work.pop()? } catch { NotFound => break }
         if ty.id >= s.types.len() || visited_types.get(ty.id) != 0u8 {
             continue
@@ -138,7 +140,7 @@ priv fn json_schema_refuse_cycle(
         if reaches_target {
             fail std.meta.Refused {
                 field: target_info.name.clone(),
-                reason: "recursive type cannot derive `std.JsonSchema`; write a manual `impl` using `$$defs` and `$$ref`",
+                reason: "recursive type cannot derive `std.JsonSchema`; write a manual `impl` with its own unique `$$id` resource (or assemble `$$defs` and `$$ref` at the root document)",
             }
         }
     }
@@ -161,38 +163,22 @@ priv fn json_schema_list_expr(mut b: std.meta.Builder, exprs: Vec<std.meta.Expr>
 }
 
 priv fn json_schema_val_bool(mut b: std.meta.Builder, cx: JsonSchemaContext, value: bool) -> std.meta.Expr {
+    let val_def = cx.value_def
     let lit = std.meta.bool_lit(mut b, value)
-    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
-        ty: cx.value_def,
-        type_args: [],
-        variant: "Bool",
-        fields: [std.meta.FieldInit { name: "value", value: lit }],
-    })
+    quote { $val_def.Bool { value: $lit } }
 }
 
 priv fn json_schema_val_str(mut b: std.meta.Builder, cx: JsonSchemaContext, value: str) -> std.meta.Expr {
+    let val_def = cx.value_def
     let lit = std.meta.str_lit(mut b, value)
-    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
-        ty: cx.value_def,
-        type_args: [],
-        variant: "Str",
-        fields: [std.meta.FieldInit { name: "value", value: lit }],
-    })
+    quote { $val_def.Str { value: $lit } }
 }
 
 priv fn json_schema_val_number(mut b: std.meta.Builder, cx: JsonSchemaContext, text: str) -> std.meta.Expr {
+    let val_def = cx.value_def
+    let num_def = cx.number_def
     let lit = std.meta.str_lit(mut b, text)
-    let num = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit {
-        ty: cx.number_def,
-        type_args: [],
-        fields: [std.meta.FieldInit { name: "text", value: lit }],
-    })
-    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit {
-        ty: cx.value_def,
-        type_args: [],
-        variant: "Number",
-        fields: [std.meta.FieldInit { name: "value", value: num }],
-    })
+    quote { $val_def.Number { value: $num_def { text: $lit } } }
 }
 
 priv fn json_schema_set_expr(
@@ -268,13 +254,8 @@ priv fn json_schema_default_expr(
             if high == 0 {
                 .Some(json_schema_val_number(mut b, cx, "${low}"))
             } else if high == -1 && low >= 0x8000_0000_0000_0000u64 {
-                let text = if low == 0x8000_0000_0000_0000u64 {
-                    "-9223372036854775808"
-                } else {
-                    let mag = (0xffff_ffff_ffff_ffffu64 - low) + 1u64
-                    "-${mag}"
-                }
-                .Some(json_schema_val_number(mut b, cx, text))
+                let mag = (0xffff_ffff_ffff_ffffu64 - low) + 1u64
+                .Some(json_schema_val_number(mut b, cx, "-${mag}"))
             } else {
                 .None
             }
@@ -313,7 +294,8 @@ priv fn json_schema_default_expr(
                 }
             }
         },
-        .Unit | .Char => .None,
+        .Char { code } => .Some(json_schema_val_number(mut b, cx, "${code}")),
+        .Unit => .None,
     }
 }
 
@@ -328,23 +310,20 @@ priv fn json_schema_field_expr(
         if ws.policy.presence is .Literal { value: .Str { value: raw_text } } {
             let set_fn = cx.set_fn
             let parse_fn = cx.parse_fn
+            let bad_def = cx.bad_def
             let raw_lit = std.meta.str_lit(mut b, raw_text)
             let key_lit = std.meta.str_lit(mut b, "default")
             quote {
-                try { $set_fn($empty_fn(), $key_lit, $parse_fn($raw_lit)?) } catch { _ => $empty_fn() }
+                try { $set_fn($empty_fn(), $key_lit, $parse_fn($raw_lit)?) } catch { $bad_def { .. } => $empty_fn() }
             }
         } else {
             quote { $empty_fn() }
         }
     } else {
         let base = json_schema_call_for_field(mut b, s, cx, ws.field)
-        let is_nullable_wrapper = json_empty_kind(s, b, ws.field.ty) is .Some(.Option | .FieldPatch)
+        let is_nullable_wrapper = json_empty_is_optional(json_empty_kind(s, b, ws.field.ty))
         if !is_nullable_wrapper && ws.policy.presence is .Literal { value: lit } {
-            let base_ty = match ws.field.refined {
-                .Some(r) => r.base,
-                .None => ws.field.ty,
-            }
-            match json_schema_default_expr(mut b, cx, base_ty, lit) {
+            match json_schema_default_expr(mut b, cx, ws.field.ty, lit) {
                 .Some(def_val) => json_schema_set_expr(mut b, cx, base, "default", def_val),
                 .None => base,
             }
@@ -397,36 +376,34 @@ priv fn json_schema_record_expr(
     json_schema_with_doc(mut b, cx, closed, doc)
 }
 
-priv fn json_schema_has_participating(plan: JsonPlan) -> bool {
-    for ws in plan.slots {
-        if ws.slot is .Some(_) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn json_schema_enum_expr(
     mut b: std.meta.Builder,
     s: std.meta.Schema,
     cx: JsonSchemaContext,
     variants: Vec<std.meta.Variant>,
     header: JsonHeaderPolicy,
-    unknown: JsonUnknownFields,
     doc: str,
 ) -> std.meta.Expr fails { std.meta.Refused } {
     let enum_case = json_enum_case(s, s.target, variants)?
+    if variants.len() == 0 {
+        let empty_fn = cx.empty_fn
+        let base = quote { $empty_fn() }
+        let any_val = quote { $empty_fn() }
+        let never = json_schema_set_expr(mut b, cx, base, "not", any_val)
+        return json_schema_with_doc(mut b, cx, never, doc)
+    }
+    let unknown: JsonUnknownFields = if header.deny_unknown_fields { .Deny } else { .Allow }
     let wire_names: Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
     json_check_unique_variants(variants, wire_names)?
     let plans: Vec<JsonPlan> = []
     let all_unit = true
     for v in variants {
         let plan = json_plan_record_with_case(mut b, s, v.fields, s.target.id, .None, header.fields_case)?
-        json_refuse_deny_flatten(plan, v.name, header.deny_unknown_fields)?
+        json_refuse_deny_flatten(plan, v.name, unknown is .Deny)?
         if unknown is .Deny {
             json_schema_refuse_alias(plan)?
         }
-        if json_schema_has_participating(plan) {
+        if json_plan_has_participating(plan) {
             all_unit = false
         }
         plans.push(plan)
@@ -451,7 +428,7 @@ priv fn json_schema_enum_expr(
         let object_fn = cx.object_fn
         for i in 0..variants.len() {
             let wire = wire_names[i]
-            let branch = if !json_schema_has_participating(plans[i]) {
+            let branch = if !json_plan_has_participating(plans[i]) {
                 json_schema_const_str_expr(mut b, cx, wire)
             } else {
                 let inner = json_schema_record_expr(mut b, s, cx, plans[i], .None, unknown, "")
@@ -479,14 +456,7 @@ pub fn std.meta.derive_json_schema(s: std.meta.Schema) -> std.meta.DerivePlan fa
     let b = std.meta.builder(s)
     let header = json_header_policy(s, s.target)?
     let target_info = std.meta.def_info(s, s.target)
-    if !(target_info.shape is .Struct { .. }) {
-        json_refuse_transparent(s, s.target, header)?
-    }
-    if !(target_info.shape is .Enum { .. }) {
-        json_refuse_tag(s, s.target, header)?
-        json_refuse_fields_case(s, s.target, header)?
-    }
-    let unknown: JsonUnknownFields = if header.deny_unknown_fields { .Deny } else { .Allow }
+    json_check_header_shape(s, s.target, target_info.shape, header)?
     let body = if header.transparent {
         let .Struct { fields, .. } = target_info.shape else {
             fail std.meta.Refused {
@@ -507,15 +477,16 @@ pub fn std.meta.derive_json_schema(s: std.meta.Schema) -> std.meta.DerivePlan fa
         json_schema_refuse_cycle(s, target_info)?
         match target_info.shape {
             .Struct { fields, .. } => {
+                let unknown: JsonUnknownFields = if header.deny_unknown_fields { .Deny } else { .Allow }
                 let plan = json_plan_record(mut b, s, fields, s.target.id, .Some(s.target))?
-                json_refuse_deny_flatten(plan, target_info.name, header.deny_unknown_fields)?
+                json_refuse_deny_flatten(plan, target_info.name, unknown is .Deny)?
                 if unknown is .Deny {
                     json_schema_refuse_alias(plan)?
                 }
                 json_schema_record_expr(mut b, s, cx, plan, .None, unknown, target_info.doc)
             },
             .Enum { variants, .. } => {
-                json_schema_enum_expr(mut b, s, cx, variants, header, unknown, target_info.doc)?
+                json_schema_enum_expr(mut b, s, cx, variants, header, target_info.doc)?
             },
             _ => fail std.meta.Refused { field: "", reason: "only structs and enums derive" },
         }

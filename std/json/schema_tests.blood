@@ -37,6 +37,65 @@ impl std.JsonSchema for NullOnly {
     }
 }
 
+@derive(Copy)
+priv struct ConditionalString {}
+
+impl std.JsonSchema for ConditionalString {
+    fn json_schema() -> std.json.Value {
+        let cond = std.json.internal.schema_set(std.json.internal.schema_empty(), "type", .Str { value: "null" })
+        let s = std.json.internal.schema_set(std.json.internal.schema_empty(), "type", .Str { value: "string" })
+        let s = std.json.internal.schema_set(move s, "if", move cond)
+        std.json.internal.schema_set(move s, "then", .Bool { value: false })
+    }
+}
+
+@derive(Copy)
+priv struct DynamicRefString {}
+
+impl std.JsonSchema for DynamicRefString {
+    fn json_schema() -> std.json.Value {
+        let s = std.json.internal.schema_set(std.json.internal.schema_empty(), "type", .Str { value: "string" })
+        std.json.internal.schema_set(move s, "$$dynamicRef", .Str { value: "#node" })
+    }
+}
+
+@derive(Copy)
+priv struct AnyOfWithConditional {}
+
+impl std.JsonSchema for AnyOfWithConditional {
+    fn json_schema() -> std.json.Value {
+        let branches = std.buf.new<std.json.Value>()
+        branches.push(std.json.internal.schema_set(std.json.internal.schema_empty(), "type", .Str { value: "string" }))
+        branches.push(std.json.internal.schema_set(std.json.internal.schema_empty(), "type", .Str { value: "null" }))
+        let cond = std.json.internal.schema_set(std.json.internal.schema_empty(), "type", .Str { value: "null" })
+        let s = std.json.internal.schema_set(std.json.internal.schema_empty(), "anyOf", .List { items: branches })
+        let s = std.json.internal.schema_set(move s, "if", move cond)
+        std.json.internal.schema_set(move s, "then", .Bool { value: false })
+    }
+}
+
+@derive(Copy)
+priv struct DuplicateTypeSchema {}
+
+impl std.JsonSchema for DuplicateTypeSchema {
+    fn json_schema() -> std.json.Value {
+        let keys = std.buf.new<str>()
+        let values = std.buf.new<std.json.Value>()
+        keys.push("type")
+        values.push(.Str { value: "null" })
+        keys.push("type")
+        values.push(.Str { value: "string" })
+        .Object { keys, values }
+    }
+}
+
+/// Any documented JSON value.
+@derive(std.Json, std.JsonSchema, std.Eq)
+@std.Json(transparent)
+priv struct DocumentedValue {
+    priv inner: std.json.Value,
+}
+
 /// Server configuration.
 @derive(std.Json, std.JsonSchema, std.Eq)
 @std.Json(rename_all: "camelCase", deny_unknown_fields)
@@ -49,6 +108,7 @@ priv struct ServerConfig {
     priv max_retries: u64 = 3,
     priv ratio: f64 = 1.5,
     priv offset: i64 = -5,
+    priv delimiter: u8 = ',',
     @std.Json(default: true)
     priv tags: Vec<str>,
     priv computed_note: Option<str> = .None,
@@ -62,6 +122,10 @@ priv struct ServerConfig {
     priv meta: str,
     @std.Json(raw)
     priv meta_default: str = "{\"ok\":true}",
+    @std.Json(raw)
+    priv meta_invalid: str = "not json",
+    @std.Json(raw, omit_empty: true)
+    priv meta_empty: str = "",
     priv payload: std.json.Value,
     priv marker: (),
     priv listen_port: Port,
@@ -154,6 +218,19 @@ priv enum UnitWithEmptyField {
     Beta { unused: () },
 }
 
+@derive(Copy)
+priv struct NeverSchema {}
+
+impl std.JsonSchema for NeverSchema {
+    fn json_schema() -> std.json.Value {
+        std.json.internal.schema_set(
+            std.json.internal.schema_empty(),
+            "not",
+            std.json.internal.schema_empty(),
+        )
+    }
+}
+
 @derive(std.Json, std.JsonSchema, std.Eq)
 priv struct AliasAllowed {
     @std.Json(alias: "old_name")
@@ -233,12 +310,55 @@ test "Option and FieldPatch nullable semantics are Draft 2020-12 exact and idemp
     assert opt_ext.get_view("anyOf") is .Some(_)
     assert opt_ext.get_view("type") is .None
 
+    // Conditional applicators, $dynamicRef, restrictive anyOf siblings, and duplicate type keys wrap in anyOf.
+    let opt_cond = Option<ConditionalString>.json_schema().encode()
+    assert opt_cond
+        == "{\"anyOf\":[{\"type\":\"string\",\"if\":{\"type\":\"null\"},\"then\":false},{\"type\":\"null\"}]}"
+    assert Option<DynamicRefString>.json_schema().encode()
+        == "{\"anyOf\":[{\"type\":\"string\",\"$$dynamicRef\":\"#node\"},{\"type\":\"null\"}]}"
+    assert Option<AnyOfWithConditional>.json_schema().encode()
+        == "{\"anyOf\":[{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}],\"if\":{\"type\":\"null\"},\"then\":false},{\"type\":\"null\"}]}"
+    assert Option<DuplicateTypeSchema>.json_schema().encode()
+        == "{\"anyOf\":[{\"type\":\"null\",\"type\":\"string\"},{\"type\":\"null\"}]}"
+    assert Option<DocumentedValue>.json_schema().encode()
+        == "{\"description\":\"Any documented JSON value.\"}"
+
     // Idempotence across nested Option / FieldPatch.
     assert Option<Option<str>>.json_schema().encode() == "{\"type\":[\"string\",\"null\"]}"
     assert std.FieldPatch<Option<str>>.json_schema().encode() == "{\"type\":[\"string\",\"null\"]}"
     assert Option<Option<Priority>>.json_schema().encode() == opt_prio
     assert std.FieldPatch<Option<Priority>>.json_schema().encode() == opt_prio
     assert Option<Option<ExternalAction>>.json_schema().encode() == opt_ext.encode()
+    assert Option<Option<ConditionalString>>.json_schema().encode() == opt_cond
+}
+
+test "schema_set updates the last duplicate key and truncates skewed buffers" {
+    let dup_keys = std.buf.new<str>()
+    let dup_vals = std.buf.new<std.json.Value>()
+    dup_keys.push("description")
+    dup_vals.push(.Str { value: "first" })
+    dup_keys.push("type")
+    dup_vals.push(.Str { value: "string" })
+    dup_keys.push("description")
+    dup_vals.push(.Str { value: "second" })
+    let updated = std.json.internal.schema_set(
+        .Object { keys: dup_keys, values: dup_vals },
+        "description",
+        .Str { value: "new" },
+    )
+    assert updated.get("description")?.encode() == "\"new\""
+
+    let skew_keys = std.buf.new<str>()
+    let skew_vals = std.buf.new<std.json.Value>()
+    skew_keys.push("type")
+    skew_keys.push("orphan")
+    skew_vals.push(.Str { value: "integer" })
+    let aligned = std.json.internal.schema_set(
+        .Object { keys: skew_keys, values: skew_vals },
+        "minimum",
+        std.json.Value.from_i64(0),
+    )
+    assert aligned.encode() == "{\"type\":\"integer\",\"minimum\":0}"
 }
 
 test "derived struct schema covers defaults, rename, raw, Value, unit, refined, docs, and deny_unknown_fields" {
@@ -260,6 +380,7 @@ test "derived struct schema covers defaults, rename, raw, Value, unit, refined, 
     assert props.get("maxRetries")?.encode() == "{\"type\":\"integer\",\"minimum\":0,\"default\":3}"
     assert props.get("ratio")?.encode() == "{\"type\":\"number\",\"default\":1.5}"
     assert props.get("offset")?.encode() == "{\"type\":\"integer\",\"default\":-5}"
+    assert props.get("delimiter")?.encode() == "{\"type\":\"integer\",\"minimum\":0,\"maximum\":255,\"default\":44}"
     assert props.get("tags")?.encode() == "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
     assert props.get("computedNote")?.encode() == "{\"type\":[\"string\",\"null\"]}"
     assert props.get("note")?.encode() == "{\"type\":[\"string\",\"null\"]}"
@@ -268,6 +389,8 @@ test "derived struct schema covers defaults, rename, raw, Value, unit, refined, 
     assert props.get("custom_id")?.encode() == "{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295}"
     assert props.get("meta")?.encode() == "{\"description\":\"Raw JSON metadata.\"}"
     assert props.get("metaDefault")?.encode() == "{\"default\":{\"ok\":true}}"
+    assert props.get("metaInvalid")?.encode() == "{}"
+    assert props.get("metaEmpty")?.encode() == "{}"
     assert props.get("payload")?.encode() == "{}"
     assert props.get("listenPort")?.encode() == "{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535}"
 
@@ -306,6 +429,8 @@ test "derived unit, internally tagged, and externally tagged enums" {
         == "{\"type\":\"string\",\"enum\":[\"low\",\"high_alert\"],\"description\":\"Priority level.\"}"
     assert UnitWithEmptyField.json_schema().encode()
         == "{\"type\":\"string\",\"enum\":[\"Alpha\",\"Beta\"]}"
+    assert Option<NeverSchema>.json_schema().encode()
+        == "{\"anyOf\":[{\"not\":{}},{\"type\":\"null\"}]}"
 
     let tagged = TaggedEvent.json_schema()
     assert tagged.get("description")?.encode() == "\"A tagged event.\""
@@ -393,6 +518,7 @@ priv fn make_schema_fixture(
     let use_paths: Vec<str> = [
         "std.json.Value",
         "std.json.Number",
+        "std.json.Bad",
         "std.json.Value.parse",
         "std.json.internal.schema_empty",
         "std.json.internal.schema_set",
@@ -487,18 +613,18 @@ test "derive_json_schema refuses alias + deny_unknown_fields, cycles to target, 
     let .Some((ef, er)) = refusal_of(e_alias) else { assert false; return }
     assert ef == "name" && er.contains("alias cannot be combined with deny_unknown_fields")
 
-    // Direct recursion through Vec<Target> (def 10 = std.Vec, type 3 = Vec<Target>).
+    // Direct recursion through Vec<Target> (def 11 = std.Vec, type 3 = Vec<Target>).
     let s_direct = make_schema_fixture(
         .Struct { linear: false, fields: [make_field("children", 3, [])] },
         [],
         [make_def("Vec", "std.Vec", .Other)],
-        [.Named { def: std.meta.Def { id: 10 }, args: [std.meta.Ty { id: 2 }] }],
+        [.Named { def: std.meta.Def { id: 11 }, args: [std.meta.Ty { id: 2 }] }],
         [3],
     )
     let .Some((df, dr)) = refusal_of(s_direct) else { assert false; return }
     assert df == "Target" && dr.contains("recursive type")
 
-    // Mutual recursion Target -> Other (def 10) -> Option<Target> (def 11, type 4).
+    // Mutual recursion Target -> Other (def 11) -> Option<Target> (def 12, type 4).
     let s_mutual = make_schema_fixture(
         .Struct { linear: false, fields: [make_field("other", 3, [])] },
         [],
@@ -507,8 +633,8 @@ test "derive_json_schema refuses alias + deny_unknown_fields, cycles to target, 
             make_def("Option", "std.Option", .Other),
         ],
         [
-            .Named { def: std.meta.Def { id: 10 }, args: [] },
-            .Named { def: std.meta.Def { id: 11 }, args: [std.meta.Ty { id: 2 }] },
+            .Named { def: std.meta.Def { id: 11 }, args: [] },
+            .Named { def: std.meta.Def { id: 12 }, args: [std.meta.Ty { id: 2 }] },
         ],
         [3, 4],
     )
@@ -521,7 +647,7 @@ test "derive_json_schema refuses alias + deny_unknown_fields, cycles to target, 
         [],
         [make_def("Cycle", "t.Cycle", .Struct { linear: false, fields: [make_field("items", 4, [])] })],
         [
-            .Named { def: std.meta.Def { id: 10 }, args: [] },
+            .Named { def: std.meta.Def { id: 11 }, args: [] },
             .Buf { elem: std.meta.Ty { id: 3 } },
         ],
         [3],
@@ -533,7 +659,7 @@ test "derive_json_schema refuses alias + deny_unknown_fields, cycles to target, 
     let .Some((_, lr)) = refusal_of(s_linear) else { assert false; return }
     assert lr.contains("linear")
 
-    // Negative Literal.Int encoding emits exact negative default.
+    // Negative Literal.Int encoding emits exact negative defaults, including i64 minimum.
     let neg_field = std.meta.Field {
         name: "delta",
         ty: std.meta.Ty { id: 3 },
@@ -542,8 +668,16 @@ test "derive_json_schema refuses alias + deny_unknown_fields, cycles to target, 
         refined: .None,
         default: .Literal { value: .Int { high: -1, low: 0xffff_ffff_ffff_fffbu64 } },
     }
+    let min_field = std.meta.Field {
+        name: "floor",
+        ty: std.meta.Ty { id: 3 },
+        born: "floor",
+        attrs: [],
+        refined: .None,
+        default: .Literal { value: .Int { high: -1, low: 0x8000_0000_0000_0000u64 } },
+    }
     let s_neg = make_schema_fixture(
-        .Struct { linear: false, fields: [neg_field] },
+        .Struct { linear: false, fields: [neg_field, min_field] },
         [],
         [],
         [.Scalar { kind: .I64 }],
@@ -551,10 +685,50 @@ test "derive_json_schema refuses alias + deny_unknown_fields, cycles to target, 
     )
     let plan = std.meta.derive_json_schema(s_neg)?
     let .Emit { exprs, .. } = plan else { assert false; return }
-    let has_minus_five = for e in exprs {
-        if e is .Str { value } && value == "-5" {
-            break true
+    let has_minus_five = false
+    let has_i64_min = false
+    for e in exprs {
+        if e is .Str { value } {
+            if value == "-5" { has_minus_five = true }
+            if value == "-9223372036854775808" { has_i64_min = true }
         }
-    } else { false }
-    assert has_minus_five
+    }
+    assert has_minus_five && has_i64_min
+
+    // Zero-variant synthetic enums (loader rejects empty source enums) emit {"not": {}} in both
+    // external and tagged forms, never an invalid empty oneOf or enum array.
+    let tag_attr = std.meta.AttrArg { key: "tag", value: .Str { value: "kind" } }
+    let deny_attr = std.meta.AttrArg { key: "deny_unknown_fields", value: .Bool { value: true } }
+    let empty_ext = make_schema_fixture(.Enum { linear: false, variants: [] }, [], [], [], [])
+    let empty_tag = make_schema_fixture(
+        .Enum { linear: false, variants: [] },
+        [tag_attr, deny_attr],
+        [],
+        [],
+        [],
+    )
+    for empty_schema in [empty_ext, empty_tag] {
+        let ep = std.meta.derive_json_schema(empty_schema)?
+        let .Emit { exprs: e_exprs, .. } = ep else { assert false; return }
+        let has_not = false
+        let empty_calls: u64 = 0
+        let set_calls: u64 = 0
+        let calls_enum_or_one_of = false
+        for e in e_exprs {
+            match e {
+                .Str { value } => if value == "not" { has_not = true },
+                // defs 6=schema_empty, 7=schema_set, 9=schema_string_enum, 10=schema_one_of.
+                .Call { callee, .. } => {
+                    if callee.id == 6 { empty_calls += 1 }
+                    if callee.id == 7 { set_calls += 1 }
+                    if callee.id == 9 || callee.id == 10 { calls_enum_or_one_of = true }
+                },
+                .Def { target, .. } => {
+                    if target.id == 9 || target.id == 10 { calls_enum_or_one_of = true }
+                },
+                _ => (),
+            }
+        }
+        assert has_not && empty_calls == 2 && set_calls == 1 && !calls_enum_or_one_of
+    }
 }

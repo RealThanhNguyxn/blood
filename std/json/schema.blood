@@ -5,25 +5,40 @@
 /// names, defaults, tagging, `flatten`, `transparent`, `raw`, and `deny_unknown_fields` cannot
 /// drift from `@derive(std.Json)`.
 ///
-/// Known limitations of `@derive(std.JsonSchema)`:
-/// - Recursive types (direct or mutual reachability back to the deriving type) are refused; write
-///   a manual `impl std.JsonSchema` using `$defs` and `$ref`.
-/// - `alias` combined with `deny_unknown_fields` is refused because `additionalProperties: false`
-///   would reject the alias on validation.
-/// - Direct refined fields emit their base type's schema without parsing the refinement predicate.
-/// - Transitively referencing a type that uses `@std.Json` operation overrides (`to_json:`,
-///   `from_json:`, `from_json_at:`, or `absent:`) currently fails schema sealing with an unknown
-///   attribute key, even when that inner type provides a manual `impl std.JsonSchema`.
+/// Contract and known limitations:
+/// - **Composable subschemas:** `Option<T>`, `std.FieldPatch<T>`, `Vec<T>`, `std.Map<str, T>`,
+///   and derived structs/enums embed `T.json_schema()` directly below the document root without
+///   hoisting `$defs`. Manual `impl std.JsonSchema` outputs must therefore be self-contained
+///   (no root-relative `#/...` references) or declare their own unique `$id` as an independent
+///   Draft 2020-12 schema resource when embedded once; for repeated or shared recursive
+///   subschemas, assemble `$defs` and `$ref` at the root document instead.
+/// - **Recursive types:** direct or mutual reachability back to the deriving type is refused;
+///   write a manual `impl std.JsonSchema` following the resource rule above.
+/// - **Numeric decode contract:** `f32`, `f64`, and `std.json.Number` emit `{"type": "number"}`,
+///   matching what [[std.Json]] accepts on decode (finite floats and valid RFC 8259 numbers).
+///   On encode, `std.Json` writes `NaN`, infinities, and malformed `std.json.Number` text as
+///   `null`, which these schemas intentionally reject.
+/// - **`alias` + `deny_unknown_fields`:** refused because `additionalProperties: false` would
+///   reject the alias on validation.
+/// - **Direct refined fields:** emit their base type's schema without parsing the predicate.
+/// - **Operation overrides:** transitively referencing a type that uses `@std.Json` operation
+///   overrides (`to_json:`, `from_json:`, `from_json_at:`, or `absent:`) currently fails schema
+///   sealing with an unknown attribute key, even with a manual `impl std.JsonSchema`.
 namespace std
 
 /// A type that emits its JSON Schema as an owned [[std.json.Value]] (Draft 2020-12 subset, no
 /// `$schema` key).
+///
+/// Returned schemas may be embedded as subschemas inside containers and derived types, so manual
+/// implementations must avoid bare root-relative `#/...` references (use a self-contained schema,
+/// or an independent schema resource with a unique `$id` when embedded once).
 @deriver(
     std.meta.derive_json_schema,
     attr_owner: std.Json,
     uses: [
         std.json.Value,
         std.json.Number,
+        std.json.Bad,
         std.json.Value.parse,
         std.json.internal.schema_empty,
         std.json.internal.schema_set,
@@ -42,8 +57,10 @@ pub fn std.json.internal.schema_empty() -> std.json.Value {
     .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
 }
 
-/// Sets `key` to `value` on an object schema, replacing an existing entry in place to preserve
-/// deterministic member order. Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
+/// Sets `key` to `value` on an object schema, replacing the last matching entry in place (matching
+/// [[std.json.Value.get]]'s last-wins lookup) and preserving member order. Trailing unpaired
+/// entries in skewed buffers are truncated before updating so appended pairs stay aligned.
+/// Internal helper for `@derive(std.JsonSchema)` expansions; no stability guarantee.
 pub fn std.json.internal.schema_set(
     move schema: std.json.Value,
     move key: str,
@@ -52,7 +69,14 @@ pub fn std.json.internal.schema_set(
     match move schema {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
-            for i in 0..n {
+            if keys.len() > n {
+                keys.truncate(n)
+            }
+            if values.len() > n {
+                values.truncate(n)
+            }
+            for offset in 0..n {
+                let i = n - 1 - offset
                 if keys.get(i) == key {
                     values.set(i, move value)
                     return .Object { keys, values }
@@ -169,14 +193,24 @@ priv fn schema_list_has_null_branch(items: buf<std.json.Value>) -> bool {
     false
 }
 
-priv fn schema_is_combinator_key(key: str) -> bool {
-    key == "enum"
-        || key == "const"
-        || key == "anyOf"
-        || key == "oneOf"
-        || key == "allOf"
-        || key == "not"
-        || key == "$$ref"
+/// Draft 2020-12 keywords that never reject `null` and do not alter resource scope: metadata
+/// annotations and keywords that apply strictly to numbers, strings, arrays, or objects. Any other
+/// keyword (including `enum`, `const`, `if`/`then`/`else`, `oneOf`, `allOf`, `not`, `$ref`,
+/// `$dynamicRef`, `$id`, `format`, and unknown extensions) forces `anyOf` wrapping instead of
+/// rewriting `"type"` in place.
+priv fn schema_is_null_safe_key(key: str) -> bool {
+    match key {
+        "title" | "description" | "default" | "deprecated" | "readOnly" | "writeOnly"
+        | "examples" | "$$comment"
+        | "multipleOf" | "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum"
+        | "maxLength" | "minLength" | "pattern" | "contentEncoding" | "contentMediaType"
+        | "prefixItems" | "items" | "contains" | "maxContains" | "minContains"
+        | "maxItems" | "minItems" | "uniqueItems" | "unevaluatedItems"
+        | "properties" | "patternProperties" | "additionalProperties" | "propertyNames"
+        | "maxProperties" | "minProperties" | "required" | "dependentRequired"
+        | "dependentSchemas" | "unevaluatedProperties" => true,
+        _ => false,
+    }
 }
 
 priv fn schema_wrap_any_of_null(move schema: std.json.Value) -> std.json.Value {
@@ -192,39 +226,39 @@ priv fn schema_wrap_any_of_null(move schema: std.json.Value) -> std.json.Value {
 
 /// Widens `schema` to also accept JSON `null` under Draft 2020-12 semantics, idempotently.
 ///
-/// Simple single-type object schemas without `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `not`, or
-/// `$ref` become `"type": [t, "null"]`; schemas with those keywords wrap in
-/// `{"anyOf": [schema, {"type": "null"}]}` because `enum` or `const` would otherwise still reject
-/// `null`.
+/// Only object schemas whose sibling keywords are all in [[schema_is_null_safe_key]] (with no
+/// duplicate `type` or `anyOf` keys) stay flat: schemas without `type` or `anyOf` (or with a single
+/// `anyOf` already containing `{"type": "null"}`) are returned unchanged, and single-type schemas
+/// become `"type": [t, "null"]`. Everything else wraps in `{"anyOf": [schema, {"type": "null"}]}`.
 priv fn schema_nullable(move schema: std.json.Value) -> std.json.Value {
     match move schema {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())
-            if n == 0 {
-                return .Object { keys, values }
-            }
-            let has_combinator = false
-            let has_other_restrictor = false
+            let has_unsafe_key = false
             let any_of_allows_null = false
+            let any_of_count: u64 = 0
+            let type_count: u64 = 0
             let type_idx: Option<u64> = .None
             for i in 0..n {
                 let k = keys.get(i)
                 if k == "type" {
+                    type_count += 1
                     type_idx = .Some(i)
                 } else if k == "anyOf" {
-                    has_combinator = true
+                    any_of_count += 1
                     if values.get(i) is .List { items } && schema_list_has_null_branch(items) {
                         any_of_allows_null = true
                     }
-                } else if schema_is_combinator_key(k) {
-                    has_combinator = true
-                    has_other_restrictor = true
+                } else if !schema_is_null_safe_key(k) {
+                    has_unsafe_key = true
                 }
             }
-            if any_of_allows_null && !has_other_restrictor && type_idx is .None {
-                return .Object { keys, values }
+            if !has_unsafe_key && type_count == 0 {
+                if any_of_count == 0 || (any_of_count == 1 && any_of_allows_null) {
+                    return .Object { keys, values }
+                }
             }
-            if !has_combinator && type_idx is .Some(idx) {
+            if !has_unsafe_key && type_count == 1 && any_of_count == 0 && type_idx is .Some(idx) {
                 match values.get(idx) {
                     .Str { value } => {
                         if value == "null" {
@@ -258,10 +292,12 @@ impl std.JsonSchema for str {
     fn json_schema() -> std.json.Value { schema_typed("string") }
 }
 
+/// Describes finite decoded `f32` values; `std.Json` encodes `NaN` and infinities as `null`.
 impl std.JsonSchema for f32 {
     fn json_schema() -> std.json.Value { schema_typed("number") }
 }
 
+/// Describes finite decoded `f64` values; `std.Json` encodes `NaN` and infinities as `null`.
 impl std.JsonSchema for f64 {
     fn json_schema() -> std.json.Value { schema_typed("number") }
 }
@@ -302,6 +338,7 @@ impl std.JsonSchema for i64 {
     fn json_schema() -> std.json.Value { schema_typed("integer") }
 }
 
+/// Describes valid RFC 8259 numbers; `std.Json` encodes malformed `Number.text` as `null`.
 impl std.JsonSchema for std.json.Number {
     fn json_schema() -> std.json.Value { schema_typed("number") }
 }
