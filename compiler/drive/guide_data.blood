@@ -332,10 +332,10 @@ Package {
 
 Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such as `app` or `ui.app`. Each part between dots starts with a letter or `_`.
 
-- **Programs:** every public `fn main()` in your package is a program: `blood run app.tools.main`. `entry` is the default. If it's set, other `main`s can't `provide { std.Unsafe }`.
+- **Programs:** every public `fn main()` in your package is a program: `blood run app.tools.main`. `entry` is the default. If it's set, other `main`s can't `provide { std.Unsafe }`. A workspace member that others depend on must set it before its `main`s get host access.
 - **Sources:** `.Blood` fetches at your compiler's `vX.Y.Z` tag. `.Path { path: "../shared" }` names a workspace folder relative to this package; without `source`, find the member by name. `.Git { url, tag | branch | rev, path? }` names a repository (`path` picks a subfolder). `package.lock` pins contents.
 - **Capabilities:** `caps` limits host access to what you list: any of `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`, or `[]` for none. Without `caps`, all of them are allowed. It limits what the package's own code may `provide`, what its `main`s may need and what you can grant to dependencies. Tests also get `test_caps`. For a workspace dependency, your `caps` and its `Dep.caps` must both cover what it declares and passes on (in `test_deps`, your `test_caps` count too).
-- **In your own workspace, set `caps` in every package you want to limit.** One without it may use any of them, even if your `caps` and its `Dep.caps` are `[]`. And `caps` doesn't limit what a caller passes in: a function with `needs { std.sys.Env }` can read the environment even if its package has `caps: []`.
+- **In your own workspace, set `caps` in every package you want to limit.** Without it, its programs and tests may use any of them, even if your `caps` and its `Dep.caps` are `[]`. And `caps` doesn't limit what a caller passes in: a function with `needs { std.sys.Env }` can read the environment even if its package has `caps: []`.
 - **Packages you download are checked for what they need, too.** If one of their functions needs access that you haven't granted, `blood check` refuses it. A direct dependency may need what its `Dep { caps }` lists, or less if its own `caps` says so. A package you don't depend on directly needs a `Grant` if it asks for access, and `via` starts at the package you added. `blood pkg add http` prints these lines (`--caps` covers only the `Dep`). Then run `blood pkg lock`. A package in your `deps` can't also have a `Grant`.
 - **`grants`** go in `workspace.blood`, or in `package.blood` if there's no workspace. Those in a fetched package don't count, and its `test_deps` aren't fetched.
 - **C code** needs `ffi`, `allow_ffi` or `allow_callbacks`: see `blood guide ffi`.
@@ -541,9 +541,9 @@ priv const GUIDE_DOC_CONCURRENCY: str = r#"# Concurrency and Parallelism
 
 Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
 
-`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. There `std.tasks.sleep` takes no real time; `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `PoolTasks` and some `std` calls (`std.text.with_capacity`) make a test native; `--engine vm` refuses it.
+`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. There `std.tasks.sleep` is instant; `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, its forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `MemFs`, forks on `PoolTasks` and some `std` calls (`std.text.with_capacity`) can make a test native, which `--engine vm` refuses.
 
-On WebAssembly, tasks run one after another. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
+On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
 
 ## Scoped tasks
 - `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes integer literal `N`; waiting forks may run queued work. Use `std.tasks.for_n_bounded` for a runtime limit.
