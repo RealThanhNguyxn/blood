@@ -119,13 +119,11 @@ priv fn wt_until_parked(page: u64, pslot: u64) -> bool {
     }
 }
 
-/// Yields a VM fiber until bound slot `pslot` of `page` reports `parked`, then signals inbox cell `cell`.
-priv fn wt_signal_when_parked(page: u64, pslot: u64, cell: u64) {
+/// Yields a VM fiber until bound slot `pslot` of `page` reports `parked`, then signals `sig`.
+priv fn InboxSignal.signal_when_parked(sig: InboxSignal, page: u64, pslot: u64) {
     let bit: u64 = 1 << pslot
     while (wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) & bit) == 0 { std.tasks.fiber_yield() }
-    let sig = inbox_signal_make(shared_inc(cell))
     let _ = sig.signal()
-    InboxSignal.release(move sig)
 }
 
 /// The two descriptors `pipe(2)` fills: the read end first, the write end second.
@@ -377,13 +375,12 @@ test "wait_any with a u64.MAX deadline or timer on a VM fiber stays wakeable wit
         assert wait_clock_ns() == std.u64.MAX - 1
         let ib = s.inbox()
         let sig = wt_sig(s, ib)
-        let sig_addr = sig.cell.addr()
-        let sib1 = std.tasks.fiber_spawn({ => wt_signal_when_parked(page, 3, sig_addr) })
+        let sib1 = std.tasks.fiber_spawn({ => sig.signal_when_parked(page, 3) })
         assert wt_wait(mut s, [ib], .Some(std.u64.MAX)) == 0
         std.tasks.fiber_join(sib1)
         assert wait_clock_ns() == std.u64.MAX - 1
         let t = s.timer(std.u64.MAX)
-        let sib2 = std.tasks.fiber_spawn({ => wt_signal_when_parked(page, 3, sig_addr) })
+        let sib2 = std.tasks.fiber_spawn({ => sig.signal_when_parked(page, 3) })
         assert wt_wait(mut s, [ib, t], .None) == 0
         std.tasks.fiber_join(sib2)
         assert wait_clock_ns() == std.u64.MAX - 1

@@ -132,8 +132,11 @@ priv fn wait_claim(claim_a: u64, tag: u32) -> bool {
 ///   (`Tasks.Deterministic`) never cancel a wait; under them an untimed wait without a descriptor
 ///   parks on its claim word, and a timed one re-checks it every 1 ms of virtual time (so, like
 ///   `Channel.recv_timeout` there, it sees a claim only once virtual time advances). A
-///   `std.u64.MAX` deadline or timer never expires on that clock and parks on the claim word like
-///   an untimed wait, so `std.u64.MAX - 1` is the largest finite deadline. On WASM, which cannot
+///   `std.u64.MAX` deadline or timer never expires on that clock (`std.u64.MAX - 1` is the largest
+///   finite deadline): without a descriptor and with no earlier finite deadline or timer, the wait
+///   parks on its claim word (including when no source is live and `deadline_ns` is
+///   `Some(std.u64.MAX)`, unlike `None`, which returns at once); with a descriptor, it keeps polling
+///   non-blockingly and naps up to `std.u64.MAX - 1`, yielding once there. On WASM, which cannot
 ///   block, a wait with nothing ready answers `None` at once.
 /// - With no descriptor in the list the waiter parks on its claim word, so every inbox signal,
 ///   channel send or close and native cancel wakes it at once. A list with a descriptor waits in
