@@ -60,7 +60,7 @@ test "for mut: an empty walk touches nothing" {
     let v: Vec<u64> = []
     let steps: u64 = 0
     for x in mut v {
-        x = x + 1
+        x += 1
         steps += 1
     }
     assert steps == 0

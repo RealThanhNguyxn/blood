@@ -997,10 +997,15 @@ test "the numbers ui_clips.h repeats are the ones Blood uses" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.test.TempDir.with_prefix("ui_clips_numbers")?
         defer std.test.TempDir.close_quiet(move td)
-        let path: str = td.join("numbers.c")?
+        let path: str = td.join("ui_clips_numbers.c")?
         std.sys.write_text(path, source)?
-        let cmd = std.sys.command(if std.os.target_os() == 0 { "clang-23" } else { "clang" })
-        for a in ["-std=c23", "-fsyntax-only", "-I.", path] { std.sys.arg(mut cmd, a) }
+        // Matches ui.window_host_tests.host_cc_run / assert_c_syntax_ok (priv to that namespace).
+        let os = std.os.target_os()
+        let cmd = std.sys.command(if os == 0 { "clang-23" } else if os == 1 { "xcrun" } else { "clang" })
+        if os == 1 { std.sys.arg(mut cmd, "clang") }
+        for a in ["-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Wstrict-prototypes", "-fsyntax-only", "-I.", path] {
+            std.sys.arg(mut cmd, a)
+        }
         let out = std.sys.Process.run_status(cmd)?
         std.test.assert_msg(out.status is .Code(0), out.stderr)
     }

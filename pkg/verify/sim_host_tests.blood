@@ -1,4 +1,5 @@
-/// The simulated host (`std.sim.SimHost`), used from a package that may not touch the real one.
+/// The simulated host (`std.sim.SimHost`), used from a package whose tests lack `Process`,
+/// `Random`, `Fs`, `Net` and `Poll`.
 namespace verify.tests
 
 /// The compiler refuses this test if `SimHost`'s `Process`, `Random`, `Fs`, `Net` or `Poll` layer
