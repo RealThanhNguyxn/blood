@@ -2012,7 +2012,6 @@ priv fn ma_row_start(
 }
 
 priv fn ma_apply_enter(mut h: Heap, plan: MaPlan, nid: u32, move v: Val, mut w: MaWalk, depth: u64) -> MaStep fails { Gap } {
-    let strings: StringBudget = if plan.from_guest { .Collect } else { .Skip }
     if !plan.needs_walk[nid.to_u64()] {
         if plan.from_guest {
             let c = ma_check_guest(h, plan, nid, v, mut w, depth)?
@@ -2032,6 +2031,7 @@ priv fn ma_apply_enter(mut h: Heap, plan: MaPlan, nid: u32, move v: Val, mut w: 
         }
     }
     ma_charge(mut w, 1u64)?
+    let strings: StringBudget = if plan.from_guest { .Collect } else { .Skip }
     let step: MaStep = match plan.nodes[nid.to_u64()] {
         MaNode.Identity => {
             let str_bytes = if plan.from_guest { ma_add_str_bytes(0u64, val_host_str_bytes(v))? } else { 0u64 }
@@ -2616,23 +2616,23 @@ priv enum MaResultStatus {
 priv fn ma_host_op_aux(op: MetaHostOp) -> Option<MaAuxKind> {
     match op {
         .Builder => .Some(.BuilderReturn),
-        MetaHostOp.PushTy | MetaHostOp.U64Ty | MetaHostOp.NamedTy
-        | MetaHostOp.PushPat | MetaHostOp.PushExpr
-        | MetaHostOp.Unit | MetaHostOp.BoolLit | MetaHostOp.UintLit | MetaHostOp.U64Lit
-        | MetaHostOp.StrLit | MetaHostOp.Param | MetaHostOp.Local | MetaHostOp.QuoteSite
-        | MetaHostOp.QuoteRead | MetaHostOp.QuoteLet | MetaHostOp.EqLocalUint
-        | MetaHostOp.CopyExpr | MetaHostOp.FieldExpr | MetaHostOp.Bin | MetaHostOp.LetExpr
-        | MetaHostOp.IfExpr | MetaHostOp.BlockStmts | MetaHostOp.BlockTail | MetaHostOp.Arm
-        | MetaHostOp.MatchExpr | MetaHostOp.StructLit | MetaHostOp.EnumUnit
-        | MetaHostOp.FnCall | MetaHostOp.TraitCall | MetaHostOp.TraitCallTyped
+        .PushTy | .U64Ty | .NamedTy
+        | .PushPat | .PushExpr
+        | .Unit | .BoolLit | .UintLit | .U64Lit
+        | .StrLit | .Param | .Local | .QuoteSite
+        | .QuoteRead | .QuoteLet | .EqLocalUint
+        | .CopyExpr | .FieldExpr | .Bin | .LetExpr
+        | .IfExpr | .BlockStmts | .BlockTail | .Arm
+        | .MatchExpr | .StructLit | .EnumUnit
+        | .FnCall | .TraitCall | .TraitCallTyped
         | .Emit | .EmitOne | .Define => .Some(.BuilderParam0),
         .DeclaredUse => .Some(.ResultRefused(.Def)),
         .TraitFns => .Some(.ResultRefused(.VecFnSig)),
         .CheckTargetNonLinear => .Some(.ResultRefused(.Unit)),
         .TakesPart => .Some(.ResultRefused(.Bool)),
-        MetaHostOp.DefInfo | MetaHostOp.TyNode | MetaHostOp.Fields | MetaHostOp.Variants
-        | MetaHostOp.IsSelf | MetaHostOp.IsStr | MetaHostOp.IsU64 | MetaHostOp.IsRead
-        | MetaHostOp.IsInout | MetaHostOp.HasImpl | MetaHostOp.ReadArg | MetaHostOp.InoutArg
+        .DefInfo | .TyNode | .Fields | .Variants
+        | .IsSelf | .IsStr | .IsU64 | .IsRead
+        | .IsInout | .HasImpl | .ReadArg | .InoutArg
         | .Numbered => .None,
     }
 }
