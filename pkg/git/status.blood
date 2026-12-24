@@ -273,11 +273,8 @@ pub fn status(
     }
 
     let out: Vec<Entry> = move extra
-    loop {
-        match entries.pop_first() {
-            .Some((_, se)) => out.push(move se),
-            .None => break,
-        }
+    while entries.pop_first() is .Some((_, se)) {
+        out.push(move se)
     }
     out.sort_by(|a: Entry, b: Entry| -> std.Ordering {
         let ra: u8 = entry_section_rank(a)
