@@ -985,10 +985,10 @@ test "lift_fact_locals pads post-snapshot locals with Unit instead of linear, vi
         hash: blood.zero_hash(),
         generics: [],
         types: blood.Types { nodes: [.Int { signed: false, bits: 64 }] },
-        node: blood.SigNode.Struct {
+        node: .Struct {
             origin: blood.NominalOrigin { a: 77, b: 1 },
             fields: [blood.SigField { name: "raw", ty: blood.Ordinal.of(0), has_default: false, private: false }],
-            ownership: blood.DeclOwnership.Linear,
+            ownership: .Linear,
         },
     }
     let lin_env = blood.Sigs {

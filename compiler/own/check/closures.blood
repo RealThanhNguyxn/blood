@@ -477,6 +477,7 @@ priv fn check_remap_local_u32(index: u32, renames: blood.cfg.Renames) -> u32 fai
     let id: blood.LocalId = blood.Ordinal.of(index.to_u64())
     blood.Ordinal.index(blood.cfg.MapIds.map_ids(id, renames)?).to_u32()
 }
+
 @derive(Copy)
 priv enum RemapLocals { Exact, PadPrefix }
 
@@ -484,21 +485,17 @@ priv fn check_remap_closure(cl: blood.cfg.CfgClosure, mapping: Vec<blood.LocalId
     blood.cfg.CfgClosure {
         params: blood.cfg.MapIds.map_ids(cl.params, renames)?,
         captures: blood.cfg.MapIds.map_ids(cl.captures, renames)?,
-        capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg_in(cl.body, mapping, mode)?,
+        capture_modes: cl.capture_modes.clone(), ret: cl.ret, body: check_remap_cfg(cl.body, mapping, mode)?,
         // A block literal's exits name the enclosing graph's blocks and temps, which keep their ids.
         inline: cl.inline.clone(), adapter: cl.adapter
     }
 }
 
-/// A closure body that does not remap is malformed, refused where it starts.
-priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>) -> blood.cfg.Cfg fails { blood.Unsupported } {
-    check_remap_cfg_in(g, mapping, .Exact)?
-}
-
-/// Remap `g`'s local ids through `mapping`. `PadPrefix` grows a shorter `capture_facts` snapshot's
-/// local table to `mapping.len()` using a lazily interned `TyNode.Unit` (never `g.header.ret`),
-/// skipping empty placeholder closure bodies (such as those built in `crossing_judge_with_tbl`).
-priv fn check_remap_cfg_in(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>, mode: RemapLocals) -> blood.cfg.Cfg fails { blood.Unsupported } {
+/// Remap `g`'s local ids through `mapping`; a closure body that does not remap is malformed and
+/// refused where it starts. `PadPrefix` grows a shorter `capture_facts` snapshot's local table to
+/// `mapping.len()` using `CfgLocal.unit_pad` (never `g.header.ret`), skipping empty placeholder
+/// closure bodies (such as those built in `crossing_judge_with_tbl`).
+priv fn check_remap_cfg(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>, mode: RemapLocals = .Exact) -> blood.cfg.Cfg fails { blood.Unsupported } {
     if g.blocks.rows.len() == 0 && g.locals.rows.len() == 0 { return g.clone() }
     let renames = blood.cfg.Renames {
         blocks: .Same, temps: .Same, sites: .Same, places: .Same,
@@ -525,9 +522,7 @@ priv fn check_remap_cfg_in(g: blood.cfg.Cfg, mapping: Vec<blood.LocalId>, mode: 
         out.header.publish_local = Option.Some(check_remap_local_u32(pl, renames)?)
     }
     if mode is .PadPrefix && g.locals.rows.len() < mapping.len() {
-        let ix = blood.TypeInterner.new()
-        let pad_ty = ix.intern(mut out.types, .Unit)
-        let pad = blood.cfg.CfgLocal { ty: pad_ty, binder: .View, role: .User }
+        let pad = blood.cfg.CfgLocal.unit_pad(mut out.types)
         out.locals = blood.Column.from_rows(Vec.filled(mapping.len(), pad))
     }
     for i in 0..g.locals.rows.len() {
@@ -612,17 +607,17 @@ priv fn check_unmap_diag(d: CheckDiag, ci: u32, order: Vec<blood.LocalId>) -> Ch
     CheckDiag { code: d.code, site: d.site, why, from_closure }
 }
 
-/// Closure bodies retain enclosing local IDs; put captures and formals at entry before solving,
-/// returning `order` (`order[new_id] == enclosing_id`) so closure diagnostics unmap cleanly.
-/// `outer` is the graph whose closure table holds `cl`: a call the closure makes of the
-/// enclosing body (`Callee.SelfRef`) or of its recursion group (`Callee.Member`) still names
-/// that body's formals and group (`sg_callee_formal`), never the captures put first here.
 /// How `check_closure_input_ordered` assigns binders to leading capture slots. `SplicedView` keeps
 /// `Binder.View` to match `LoanTable.spliced_captures` (shared `OriginSource.Storage` entry loans
 /// and local-copy rebind filtering in `flow_note_level`, while still tracking through-handle writes).
 @derive(Copy)
 priv enum CaptureBinderPolicy { Recorded, SplicedView }
 
+/// Closure bodies retain enclosing local IDs; put captures and formals at entry before solving,
+/// returning `order` (`order[new_id] == enclosing_id`) so closure diagnostics unmap cleanly.
+/// `outer` is the graph whose closure table holds `cl`: a call the closure makes of the
+/// enclosing body (`Callee.SelfRef`) or of its recursion group (`Callee.Member`) still names
+/// that body's formals and group (`sg_callee_formal`), never the captures put first here.
 priv fn check_closure_input_ordered(outer: blood.cfg.Cfg, cl: blood.cfg.CfgClosure, binders: CaptureBinderPolicy = .Recorded) -> (blood.cfg.Cfg, Vec<blood.LocalId>) fails { blood.Unsupported } {
     let order: Vec<blood.LocalId> = cl.captures.clone()
     for id in cl.params { if !order.contains(id) { order.push(id) } }

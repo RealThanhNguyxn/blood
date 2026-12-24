@@ -293,6 +293,14 @@ pub fn FnHeader.new() -> FnHeader { FnHeader {} }
 @derive(Eq, Copy)
 pub struct CfgLocal { ty: blood.TyId, binder: blood.Binder, role: blood.LocalRole = blood.LocalRole.User, pres_local: Option<u32> = Option<u32>.None }
 
+/// A non-linear `()` local used to pad shorter `capture_facts` snapshots (never `header.ret`,
+/// which may be linear, `view`, or `Never`).
+pub fn CfgLocal.unit_pad(mut types: blood.Types) -> CfgLocal {
+    let ix = blood.TypeInterner.new()
+    let ty = ix.intern(mut types, .Unit)
+    CfgLocal { ty, binder: .View, role: .User }
+}
+
 pub struct CfgClosure {
     params: Vec<blood.LocalId>
     captures: Vec<blood.LocalId>

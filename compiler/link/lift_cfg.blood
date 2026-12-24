@@ -108,7 +108,7 @@ priv fn lift_admit_facts(body: blood.cfg.Cfg, mut map: Map<blood.LocalId, blood.
 /// never shift and `header.ret` (which may be linear, `view`, or `Never`) never leaks into them.
 /// Any unmapped synthetic `publish` slot stays untouched for `lift_ensure_bool_in_graph`.
 priv fn lift_fact_locals(mut body: blood.cfg.Cfg, src_locals: blood.Column<blood.LocalId, blood.cfg.CfgLocal>, map: Map<blood.LocalId, blood.LocalId>) fails { blood.Unsupported } {
-    let pad: Option<blood.TyId> = .None
+    let pad: Option<blood.cfg.CfgLocal> = .None
     let keys = map.keys_view()
     let values = map.values_view()
     for i in 0..keys.len() {
@@ -124,16 +124,15 @@ priv fn lift_fact_locals(mut body: blood.cfg.Cfg, src_locals: blood.Column<blood
                 blood.put(mut body.locals, dst, move loc) ?? fail link_stop(.BadCallback)
             }
         } else {
-            let pad_ty = match pad {
-                .Some(ty) => ty
+            let pad_local = match pad {
+                .Some(loc) => loc
                 .None => {
-                    let ix = blood.TypeInterner.new()
-                    let ty = ix.intern(mut body.types, .Unit)
-                    pad = .Some(ty)
-                    ty
+                    let loc = blood.cfg.CfgLocal.unit_pad(mut body.types)
+                    pad = .Some(loc)
+                    loc
                 }
             }
-            blood.put(mut body.locals, dst, blood.cfg.CfgLocal { ty: pad_ty, binder: .View, role: .User }) ?? fail link_stop(.BadCallback)
+            blood.put(mut body.locals, dst, pad_local) ?? fail link_stop(.BadCallback)
         }
     }
 }
