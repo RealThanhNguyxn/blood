@@ -1,7 +1,9 @@
 /// Analytic signed-area glyph rasterizer, parametric stem darkening, and subpixel quantization.
 namespace font
 
-/// Maximum flattened line segments accepted for one glyph across all contours and curves.
+/// Maximum flattened outline segments accepted for one glyph across all contours and curves.
+/// `RenderingMode.Smoothed` join expansion emits at most 3 vertices per flattened vertex; total
+/// scanline row and cell-crossing work remains capped by `MAX_RASTER_WORK`.
 pub const MAX_SEGMENTS: u32 = 262_144
 /// Maximum rasterized bitmap width or height (and atlas page dimension) in pixels.
 pub const MAX_DIMENSION_PIXELS: u32 = 4096
@@ -16,8 +18,9 @@ priv const FLATTEN_TOLERANCE: f64 = 0.1
 priv const WANG_QUAD_COEFF: f64 = 1.0 / (4.0 * FLATTEN_TOLERANCE)
 priv const WANG_CUBIC_COEFF: f64 = 3.0 / (4.0 * FLATTEN_TOLERANCE)
 priv const VERTEX_DEDUP_EPS_SQ: f64 = 1.0e-10
-priv const DEGENERATE_AREA_EPS: f64 = 1.0e-12
-priv const COLLINEAR_DIST_EPS_SQ: f64 = 1.0e-12
+priv const COLLINEAR_MIN_TOLERANCE: f64 = 1.0e-12
+priv const COLLINEAR_ULP_FACTOR: f64 = 32.0
+priv const AREA_ERROR_ULP_FACTOR: f64 = 32.0
 
 // Clean-room parametric stem darkening grounded in published CFF stem-darkening magnitudes:
 // ramps from 0 at 0 ppem to full per-side radius at 8 ppem, holds through 18 ppem, and tapers
@@ -30,12 +33,14 @@ priv const DARKEN_BASE_Y: f32 = 0.08
 priv const DARKEN_LUMINANCE_DROP: f32 = 0.6
 priv const MITER_LIMIT: f64 = 1.5
 priv const MITER_MIN_DENOM: f64 = 0.05
-priv const HAIRPIN_NORMAL_EPS: f64 = 1.0e-6
+priv const STRAIGHT_TURN_EPS: f64 = 1.0e-12
+priv const BISECTOR_MIN_LEN: f64 = 1.0e-12
 
 /// Outline rendering mode controlling parametric geometric stem darkening.
 @derive(Copy, Eq, Hash, Show)
 pub enum RenderingMode {
-    /// Applies parametric geometric outline dilation below 48 ppem.
+    /// Applies parametric geometric outline dilation below 48 ppem via a winding-number-preserving
+    /// offset in isotropic `(x / rx, y / ry)` space when both per-side radii are positive.
     Smoothed,
     /// Rasterizes the scaled outline directly without stem darkening.
     Crisp,
@@ -106,10 +111,27 @@ priv struct ContourSpan {
     priv end: u32,
 }
 
+@derive(Copy)
+priv struct RingMetrics {
+    priv area2: f64,
+    priv area_error: f64,
+    priv max_coord: f64,
+}
+
+@derive(Copy)
+priv struct IsotropicEdge {
+    priv ux: f64,
+    priv uy: f64,
+    priv nx: f64,
+    priv ny: f64,
+    priv length: f64,
+}
+
 /// Flattening `OutlineSink` that scales Y-up font units into Y-down `f64` pixel space and reuses
 /// its owned segment and contour buffers across calls.
 priv struct FlattenSink {
-    priv scale: f64,
+    priv pixels_per_em: f64,
+    priv units_per_em: f64,
     priv phase_x: f64,
     priv mode: FlattenSink.Mode,
     priv state: FlattenSink.State,
@@ -127,6 +149,7 @@ priv struct FlattenSink {
 pub struct Rasterizer {
     priv outline: Scratch,
     priv sink: FlattenSink,
+    priv simplified: Vec<Point2>,
     priv dilated: Vec<Point2>,
     priv accum: Vec<f32>,
     priv accum_dirty_len: u64,
@@ -182,7 +205,8 @@ pub fn Rasterizer.new() -> Rasterizer {
     Rasterizer {
         outline: Scratch.new(),
         sink: FlattenSink {
-            scale: 1.0,
+            pixels_per_em: 1.0,
+            units_per_em: 1.0,
             phase_x: 0.0,
             mode: .Segments,
             state: .Closed,
@@ -195,6 +219,7 @@ pub fn Rasterizer.new() -> Rasterizer {
             vertices: Vec.new(),
             contours: Vec.new(),
         },
+        simplified: Vec.new(),
         dilated: Vec.new(),
         accum: Vec.new(),
         accum_dirty_len: 0,
@@ -229,16 +254,19 @@ priv fn points_close(a: Point2, b: Point2) -> bool {
     dx * dx + dy * dy < VERTEX_DEDUP_EPS_SQ
 }
 
-/// Resets `sink` for a new glyph while retaining its allocated buffers. Kept as a free `priv fn`
-/// so sibling files in `namespace font` can call it without exposing a `pub` method.
+/// Resets `sink` for a new glyph while retaining its allocated buffers. Caller passes finite
+/// positive `pixels_per_em` (widened from `f32`) and `units_per_em`. Kept as a free `priv fn` so
+/// sibling files in `namespace font` can call it without exposing a `pub` method.
 priv fn reset_flatten_sink(
     mut sink: FlattenSink,
-    scale: f64,
+    pixels_per_em: f64,
+    units_per_em: f64,
     phase_x: f64,
     mode: FlattenSink.Mode,
 ) {
     let origin = Point2 { x: 0.0, y: 0.0 }
-    sink.scale = scale
+    sink.pixels_per_em = pixels_per_em
+    sink.units_per_em = units_per_em
     sink.phase_x = phase_x
     sink.mode = mode
     sink.state = .Closed
@@ -254,8 +282,11 @@ priv fn reset_flatten_sink(
 
 @inline
 priv fn FlattenSink.map_point(mut sink: FlattenSink, x: f32, y: f32) -> Option<Point2> {
-    let px = x.to_f64() * sink.scale + sink.phase_x
-    let py = -y.to_f64() * sink.scale
+    // x, y, and pixels_per_em are widened from f32 (24-bit significand each), so their product is
+    // exact in f64 (53-bit significand) and one division preserves exact integer pixel boundaries.
+    let px = (x.to_f64() * sink.pixels_per_em) / sink.units_per_em + sink.phase_x
+    let raw_y = -(y.to_f64() * sink.pixels_per_em) / sink.units_per_em
+    let py = if raw_y == 0.0 { 0.0 } else { raw_y }
     if !coord_ok_f64(px) || !coord_ok_f64(py) {
         sink.error = .Some(Error { kind: .LimitExceeded, at: 0 })
         return .None
@@ -313,9 +344,9 @@ priv fn FlattenSink.close_contour(mut sink: FlattenSink) {
         return
     }
     if sink.mode is .Contours {
-        let cstart = sink.contour_start.to_u64()
-        let first = sink.vertices[cstart]
-        while sink.vertices.len() > cstart + 1 {
+        let contour_start = sink.contour_start.to_u64()
+        let first = sink.vertices[contour_start]
+        while sink.vertices.len() > contour_start + 1 {
             let last = sink.vertices[sink.vertices.len() - 1]
             if !points_close(last, first) {
                 break
@@ -323,10 +354,10 @@ priv fn FlattenSink.close_contour(mut sink: FlattenSink) {
             sink.vertices.truncate(sink.vertices.len() - 1)
         }
         let end = sink.vertices.len()
-        if end - cstart >= 3 {
+        if end - contour_start >= 3 {
             sink.contours.push(ContourSpan { start: sink.contour_start, end: end.to_u32() })
         } else {
-            sink.vertices.truncate(cstart)
+            sink.vertices.truncate(contour_start)
         }
     }
 }
@@ -461,38 +492,23 @@ impl OutlineSink for FlattenSink {
     }
 }
 
-/// Outward unit normal in Y-down space for a deduplicated edge (`|b - a| >= 1e-5`).
-/// `sign` is `+1.0` when total signed double-area is positive (`(dy, -dx) / len`) and `-1.0`
-/// when negative (`(-dy, dx) / len`).
+/// Coordinate-scaled perpendicular-distance tolerance for collinearity checks. At `2^26` px this is
+/// ~`4.77e-7` px (covering `f64` mapping and Bernstein rounding, still > 20x below vertex dedup).
 @inline
-priv fn edge_normal(a: Point2, b: Point2, sign: f64) -> (f64, f64) {
-    let dx = b.x - a.x
-    let dy = b.y - a.y
-    let len = std.f64.sqrt(dx * dx + dy * dy)
-    (sign * dy / len, -sign * dx / len)
+priv fn collinear_tolerance(max_coord: f64) -> f64 {
+    std.f64.max(COLLINEAR_MIN_TOLERANCE, COLLINEAR_ULP_FACTOR * std.f64.EPSILON * max_coord)
 }
 
+/// Adds `value` into a Neumaier compensated running sum `(sum, comp)`.
 @inline
-priv fn miter_offset(n0x: f64, n0y: f64, n1x: f64, n1y: f64) -> (f64, f64) {
-    let sx = n0x + n1x
-    let sy = n0y + n1y
-    let denom = 1.0 + n0x * n1x + n0y * n1y
-    if denom > MITER_MIN_DENOM {
-        let mx = sx / denom
-        let my = sy / denom
-        let mlen = std.f64.sqrt(mx * mx + my * my)
-        if mlen > MITER_LIMIT {
-            let k = MITER_LIMIT / mlen
-            return (mx * k, my * k)
-        }
-        return (mx, my)
-    }
-    let slen = std.f64.sqrt(sx * sx + sy * sy)
-    if slen > HAIRPIN_NORMAL_EPS {
-        (sx / slen, sy / slen)
+priv fn neumaier_add(sum: f64, comp: f64, value: f64) -> (f64, f64) {
+    let next = sum + value
+    let delta = if std.f64.abs(sum) >= std.f64.abs(value) {
+        (sum - next) + value
     } else {
-        (0.0, 0.0)
+        (value - next) + sum
     }
+    (next, comp + delta)
 }
 
 priv fn emit_ring_segments(ring: [Point2], mut segments: Vec<LineSegment>) {
@@ -509,56 +525,54 @@ priv fn emit_ring_segments(ring: [Point2], mut segments: Vec<LineSegment>) {
     }
 }
 
-/// Signed double-area of a closed contour (`ring.len() >= 3`), anchored at `ring[0]` to avoid
-/// catastrophic cancellation far from the origin.
-priv fn ring_signed_double_area(ring: [Point2]) -> f64 {
+/// Computes compensated signed double-area, a coordinate-scaled rounding-error bound, and the
+/// maximum coordinate magnitude of a closed contour (`ring.len() >= 3`), anchored at `ring[0]`.
+/// Caller ensures coordinates are bounded by `MAX_OUTLINE_COORDINATE` (`|dx|, |dy| <= 2^27`), so
+/// `dx * dx + dy * dy` and `sum_abs_cross` cannot overflow `f64`.
+priv fn ring_metrics(ring: [Point2]) -> RingMetrics {
     let ox = ring[0].x
     let oy = ring[0].y
-    let px = ring[1].x - ox
-    let py = ring[1].y - oy
-    let total: f64 = 0.0
+    let max_coord = std.f64.max(std.f64.abs(ox), std.f64.abs(oy))
+    let prev = ring[1]
+    max_coord = std.f64.max(max_coord, std.f64.max(std.f64.abs(prev.x), std.f64.abs(prev.y)))
+    let px = prev.x - ox
+    let py = prev.y - oy
+    let perimeter = std.f64.sqrt(px * px + py * py)
+    let area_sum: f64 = 0.0
+    let area_comp: f64 = 0.0
+    let sum_abs_cross: f64 = 0.0
     let i: u64 = 2
     while i < ring.len() {
-        let cx = ring[i].x - ox
-        let cy = ring[i].y - oy
-        total += px * cy - cx * py
+        let cur = ring[i]
+        max_coord = std.f64.max(max_coord, std.f64.max(std.f64.abs(cur.x), std.f64.abs(cur.y)))
+        let dx = cur.x - prev.x
+        let dy = cur.y - prev.y
+        perimeter += std.f64.sqrt(dx * dx + dy * dy)
+        let cx = cur.x - ox
+        let cy = cur.y - oy
+        let term0 = px * cy
+        let term1 = cx * py
+        let (next_sum, next_comp) = neumaier_add(area_sum, area_comp, term0 - term1)
+        area_sum = next_sum
+        area_comp = next_comp
+        sum_abs_cross += std.f64.abs(term0) + std.f64.abs(term1)
+        prev = cur
         px = cx
         py = cy
         i += 1
     }
-    total
+    perimeter += std.f64.sqrt(px * px + py * py)
+    // By the shoelace gradient, vertex rounding of O(eps * max_coord) shifts area2 by at most
+    // O(eps * max_coord * perimeter) independent of vertex count; 32 * eps leaves headroom for
+    // mapping, subpixel phase addition, Bernstein evaluation, and compensated summation.
+    let error_scale = max_coord * perimeter + sum_abs_cross
+    let area_error = AREA_ERROR_ULP_FACTOR * std.f64.EPSILON * error_scale
+    RingMetrics { area2: area_sum + area_comp, area_error, max_coord }
 }
 
-priv fn signed_double_area(vertices: [Point2], contours: [ContourSpan]) -> f64 {
-    let total: f64 = 0.0
-    for span in contours {
-        total += ring_signed_double_area(vertices[span.start.to_u64()..span.end.to_u64()])
-    }
-    total
-}
-
-/// Returns `(width, height)` of the axis-aligned bounding box of a non-empty contour.
-priv fn ring_bounds_span(ring: [Point2]) -> (f64, f64) {
-    let first = ring[0]
-    let min_x = first.x
-    let max_x = first.x
-    let min_y = first.y
-    let max_y = first.y
-    let i: u64 = 1
-    while i < ring.len() {
-        let p = ring[i]
-        min_x = std.f64.min(min_x, p.x)
-        max_x = std.f64.max(max_x, p.x)
-        min_y = std.f64.min(min_y, p.y)
-        max_y = std.f64.max(max_y, p.y)
-        i += 1
-    }
-    (max_x - min_x, max_y - min_y)
-}
-
-/// Returns `true` when every vertex of a non-empty contour lies within `1e-6` px of the line
+/// Returns `true` when every vertex of a non-empty contour lies within `tolerance` px of the line
 /// through `ring[0]` and the vertex farthest from it.
-priv fn ring_is_collinear(ring: [Point2]) -> bool {
+priv fn ring_is_collinear(ring: [Point2], tolerance: f64) -> bool {
     let ox = ring[0].x
     let oy = ring[0].y
     let fx: f64 = 0.0
@@ -576,7 +590,7 @@ priv fn ring_is_collinear(ring: [Point2]) -> bool {
         }
         i += 1
     }
-    let limit = COLLINEAR_DIST_EPS_SQ * max_dist_sq
+    let limit = tolerance * tolerance * max_dist_sq
     i = 1
     while i < ring.len() {
         let dx = ring[i].x - ox
@@ -590,35 +604,171 @@ priv fn ring_is_collinear(ring: [Point2]) -> bool {
     true
 }
 
-/// Returns `true` when every edge of `dilated` collapsed or reversed relative to `original`.
-/// Caller ensures `original.len() == dilated.len() >= 3`.
-priv fn ring_all_edges_reversed(original: [Point2], dilated: [Point2]) -> bool {
-    let n = original.len()
-    let prev_orig = original[n - 1]
-    let prev_dil = dilated[n - 1]
-    let i: u64 = 0
-    while i < n {
-        let cur_orig = original[i]
-        let cur_dil = dilated[i]
-        let dot = (cur_dil.x - prev_dil.x) * (cur_orig.x - prev_orig.x)
-            + (cur_dil.y - prev_dil.y) * (cur_orig.y - prev_orig.y)
-        if dot > 0.0 {
-            return false
-        }
-        prev_orig = cur_orig
-        prev_dil = cur_dil
-        i += 1
+/// Returns `true` when `b` lies strictly forward between `a` and `c` (`(b - a) . (c - b) > 0`, so
+/// 180-degree folds and backward turns are kept) and within `sqrt(tolerance_sq)` of chord `a -> c`.
+@inline
+priv fn is_forward_collinear(a: Point2, b: Point2, c: Point2, tolerance_sq: f64) -> bool {
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let bcx = c.x - b.x
+    let bcy = c.y - b.y
+    if abx * bcx + aby * bcy <= 0.0 {
+        return false
     }
-    true
+    let acx = c.x - a.x
+    let acy = c.y - a.y
+    let cross = abx * acy - aby * acx
+    cross * cross <= tolerance_sq * (acx * acx + acy * acy)
 }
 
-/// Offsets closed, deduplicated contours (`len >= 3`) by `(rx, ry)` and appends non-horizontal
-/// edges to `segments`. Caller ensures `rx >= 0`, `ry >= 0`, and at least one is positive.
+/// Copies `ring` into `out` while stripping forward-collinear vertices in `O(n)` time, returning
+/// the `head` offset of the active slice `out[head..out.len()]`. Because every dropped vertex has
+/// `(b - a) . (c - b) > 0`, `|c - a| > |b - a|`, so surviving edges remain strictly non-zero.
+priv fn strip_collinear_into(ring: [Point2], tolerance: f64, mut out: Vec<Point2>) -> u64 {
+    let tolerance_sq = tolerance * tolerance
+    out.clear()
+    out.reserve(ring.len())
+    for p in ring {
+        while out.len() >= 2 {
+            let n = out.len()
+            if !is_forward_collinear(out[n - 2], out[n - 1], p, tolerance_sq) {
+                break
+            }
+            out.truncate(n - 1)
+        }
+        out.push(p)
+    }
+    let head: u64 = 0
+    while out.len() - head >= 3 {
+        let n = out.len()
+        if is_forward_collinear(out[n - 2], out[n - 1], out[head], tolerance_sq) {
+            out.truncate(n - 1)
+            continue
+        }
+        if is_forward_collinear(out[n - 1], out[head], out[head + 1], tolerance_sq) {
+            head += 1
+            continue
+        }
+        break
+    }
+    head
+}
+
+/// Unit tangent, outward unit normal, and length of a deduplicated edge (`|b - a| >= 1e-5`) in
+/// isotropic Y-down space `(x / rx, y / ry)`. Caller ensures `rx` and `ry` are positive `f32`
+/// values widened to `f64` (`>= 1.4e-45`, so `(2^27 / rx)^2` cannot overflow `f64`). In Y-down
+/// space, `sign = +1.0` matches positive shoelace area (CW outer contour), so `(uy, -ux)` points
+/// outward from ink and inward into counters.
+@inline
+priv fn isotropic_edge(a: Point2, b: Point2, rx: f64, ry: f64, sign: f64) -> IsotropicEdge {
+    let du = (b.x - a.x) / rx
+    let dv = (b.y - a.y) / ry
+    let length = std.f64.sqrt(du * du + dv * dv)
+    let ux = du / length
+    let uy = dv / length
+    IsotropicEdge { ux, uy, nx: uy * sign, ny: -ux * sign, length }
+}
+
+@inline
+priv fn push_offset_point(
+    vertex: Point2,
+    ox: f64,
+    oy: f64,
+    rx: f64,
+    ry: f64,
+    mut out: Vec<Point2>,
+) fails { Error } {
+    let px = vertex.x + ox * rx
+    let py = vertex.y + oy * ry
+    if !coord_ok_f64(px) || !coord_ok_f64(py) {
+        fail Error { kind: .LimitExceeded, at: 0 }
+    }
+    out.push(Point2 { x: px, y: py })
+}
+
+/// Offsets one simplified closed contour (`ring.len() >= 3`, edges `>= 1e-5` px) by unit distance
+/// in isotropic `(x / rx, y / ry)` space using the Chen and McMains (2005)
+/// winding-number-preserving rule, appending non-horizontal edges to `segments`.
+priv fn dilate_ring_into(
+    ring: [Point2],
+    rx: f64,
+    ry: f64,
+    sign: f64,
+    mut dilated: Vec<Point2>,
+    mut segments: Vec<LineSegment>,
+) fails { Error } {
+    let n = ring.len()
+    dilated.clear()
+    dilated.reserve(n)
+    let e0 = isotropic_edge(ring[n - 1], ring[0], rx, ry, sign)
+    let i: u64 = 0
+    while i < n {
+        let next_index = if i + 1 < n { i + 1 } else { 0 }
+        let vertex = ring[i]
+        let e1 = isotropic_edge(vertex, ring[next_index], rx, ry, sign)
+        let turn = (e0.ux * e1.uy - e0.uy * e1.ux) * sign
+        let dot = e0.nx * e1.nx + e0.ny * e1.ny
+        let denom = 1.0 + dot
+        if std.f64.abs(turn) <= STRAIGHT_TURN_EPS && dot > 0.0 {
+            push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
+        } else if turn > 0.0 {
+            // |n0 + n1|^2 / (1 + dot)^2 == 2 / denom, so this checks |miter| <= MITER_LIMIT.
+            if denom * MITER_LIMIT * MITER_LIMIT >= 2.0 {
+                let mx = (e0.nx + e1.nx) / denom
+                let my = (e0.ny + e1.ny) / denom
+                push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
+            } else {
+                // Clamped 3-vertex fan keeps both offset edges at unit distance up to vertex.
+                let bx = e0.nx + e1.nx
+                let by = e0.ny + e1.ny
+                let bisector_len = std.f64.sqrt(bx * bx + by * by)
+                let (mx, my): (f64, f64) = if bisector_len > BISECTOR_MIN_LEN {
+                    ((bx / bisector_len) * MITER_LIMIT, (by / bisector_len) * MITER_LIMIT)
+                } else {
+                    (e0.ux * MITER_LIMIT, e0.uy * MITER_LIMIT)
+                }
+                push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
+                push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
+                push_offset_point(vertex, e1.nx, e1.ny, rx, ry, mut dilated)?
+            }
+        } else if turn < 0.0
+            && denom >= MITER_MIN_DENOM
+            && (-turn) / denom <= 0.5 * std.f64.min(e0.length, e1.length) {
+            // Concave-ink miter trim is tan(theta / 2) = (-turn) / denom; fitting within both
+            // half-edges keeps the two ribbons disjoint non-negative trapezoids with zero overlap.
+            let mx = (e0.nx + e1.nx) / denom
+            let my = (e0.ny + e1.ny) / denom
+            push_offset_point(vertex, mx, my, rx, ry, mut dilated)?
+        } else {
+            // Exact Chen-McMains concave join p_a -> v -> p_b (also handles exact 180-degree folds
+            // where turn == 0 and dot < 0), keeping |winding| >= 1 across collapsed regions.
+            push_offset_point(vertex, e0.nx, e0.ny, rx, ry, mut dilated)?
+            push_offset_point(vertex, 0.0, 0.0, rx, ry, mut dilated)?
+            push_offset_point(vertex, e1.nx, e1.ny, rx, ry, mut dilated)?
+        }
+        e0 = e1
+        i += 1
+    }
+    emit_ring_segments(dilated.view_of(), mut segments)
+}
+
+/// Offsets closed, deduplicated contours (`len >= 3`) by `(rx, ry)` using one isotropic-space
+/// winding-number-preserving rule (Chen and McMains 2005) and appends non-horizontal edges to
+/// `segments`. Caller ensures `rx > 0.0` and `ry > 0.0` (widened from `f32`).
+///
+/// Collinear contours are skipped unconditionally. When total signed area falls within its
+/// rounding-error bound, or for an individual non-collinear contour within its error bound,
+/// contours are emitted undilated. Otherwise forward-collinear vertices are stripped so offsetting
+/// is invariant under straight-edge subdivision; collapsed counters, thin arms, and narrow ink
+/// traps retain `|winding| >= 1` and stay filled while surviving lobes stay open. Because the
+/// analytic accumulator integrates signed winding, overlapping `|winding| >= 2` ribbons inside a
+/// partially covered pixel can slightly over-darken that pixel toward `255`.
 priv fn dilate_contours_into(
     vertices: [Point2],
     contours: [ContourSpan],
     rx: f64,
     ry: f64,
+    mut simplified: Vec<Point2>,
     mut dilated: Vec<Point2>,
     mut segments: Vec<LineSegment>,
 ) fails { Error } {
@@ -626,59 +776,58 @@ priv fn dilate_contours_into(
         return
     }
     segments.reserve(vertices.len())
-    let total_area = signed_double_area(vertices, contours)
-    if total_area == 0.0 {
+    let total_sum: f64 = 0.0
+    let total_comp: f64 = 0.0
+    let total_error: f64 = 0.0
+    for span in contours {
+        let ring = vertices[span.start.to_u64()..span.end.to_u64()]
+        let metrics = ring_metrics(ring)
+        if ring_is_collinear(ring, collinear_tolerance(metrics.max_coord)) {
+            continue
+        }
+        let (next_sum, next_comp) = neumaier_add(total_sum, total_comp, metrics.area2)
+        total_sum = next_sum
+        total_comp = next_comp
+        total_error += metrics.area_error
+    }
+    let total_area = total_sum + total_comp
+    if std.f64.abs(total_area) <= total_error {
         for span in contours {
-            emit_ring_segments(vertices[span.start.to_u64()..span.end.to_u64()], mut segments)
+            let ring = vertices[span.start.to_u64()..span.end.to_u64()]
+            let metrics = ring_metrics(ring)
+            if !ring_is_collinear(ring, collinear_tolerance(metrics.max_coord)) {
+                emit_ring_segments(ring, mut segments)
+            }
         }
         return
     }
     let sign: f64 = if total_area > 0.0 { 1.0 } else { -1.0 }
     for span in contours {
         let ring = vertices[span.start.to_u64()..span.end.to_u64()]
-        let area2 = ring_signed_double_area(ring)
-        let (bw, bh) = ring_bounds_span(ring)
-        let span_sq = bw * bw + bh * bh
-        if std.f64.abs(area2) <= DEGENERATE_AREA_EPS * span_sq {
-            // Skip collinear contours so they neither gain spurious ink nor inflate the bbox;
-            // emit non-collinear zero-area contours (e.g. symmetric bowties) undilated.
-            if !ring_is_collinear(ring) {
-                emit_ring_segments(ring, mut segments)
-            }
+        let metrics = ring_metrics(ring)
+        let tolerance = collinear_tolerance(metrics.max_coord)
+        if ring_is_collinear(ring, tolerance) {
             continue
         }
-        let is_counter = area2 * sign < 0.0
-        if is_counter && (bw <= 2.0 * rx || bh <= 2.0 * ry) {
+        if std.f64.abs(metrics.area2) <= metrics.area_error {
+            // Preserve symmetric bowties undilated and let retraced paths cancel to zero ink.
+            emit_ring_segments(ring, mut segments)
             continue
         }
-        let n = ring.len()
-        dilated.clear()
-        dilated.reserve(n)
-        let n0 = edge_normal(ring[n - 1], ring[0], sign)
-        let i: u64 = 0
-        while i < n {
-            let next_i = if i + 1 < n { i + 1 } else { 0 }
-            let cur = ring[i]
-            let n1 = edge_normal(cur, ring[next_i], sign)
-            let (mx, my) = miter_offset(n0.0, n0.1, n1.0, n1.1)
-            let dx = cur.x + mx * rx
-            let dy = cur.y + my * ry
-            if !coord_ok_f64(dx) || !coord_ok_f64(dy) {
-                fail Error { kind: .LimitExceeded, at: 0 }
-            }
-            dilated.push(Point2 { x: dx, y: dy })
-            n0 = n1
-            i += 1
+        let head = strip_collinear_into(ring, tolerance, mut simplified)
+        let end = simplified.len()
+        // Chained drops within tolerance can shrink a nearly collinear 4+-gon below 3 vertices.
+        if end - head < 3 {
+            continue
         }
-        if is_counter {
-            let new_area2 = ring_signed_double_area(dilated.view_of())
-            if new_area2 * area2 <= 0.0
-                || std.f64.abs(new_area2) >= std.f64.abs(area2)
-                || ring_all_edges_reversed(ring, dilated.view_of()) {
-                continue
-            }
-        }
-        emit_ring_segments(dilated.view_of(), mut segments)
+        dilate_ring_into(
+            simplified.view_of()[head..end],
+            rx,
+            ry,
+            sign,
+            mut dilated,
+            mut segments,
+        )?
     }
 }
 
@@ -816,12 +965,11 @@ priv fn accum_row_span(
     }
 }
 
-/// Rasterizes one shifted segment with endpoints in `[0, w] x [0, h]` into `accum` (stride
-/// `w + 2`), debiting every crossed row and extra column cell from `work_left`.
+/// Rasterizes one shifted segment with endpoints in `[0, w] x [0, h]` into `accum` (`h` rows of
+/// stride `w + 2`), debiting every crossed row and extra column cell from `work_left`.
 priv fn raster_line(
     mut accum: [f32],
     w: u64,
-    h: u64,
     w_f: f32,
     seg: LocalSegment,
     mut work_left: u64,
@@ -834,11 +982,9 @@ priv fn raster_line(
     } else {
         (seg.x1, seg.y1, seg.x0, seg.y0, -1.0)
     }
+    // 0.0 <= sy < ey <= h (integer h <= 4096, exact in f32) implies floor(sy) < ceil(ey) <= h.
     let y_first = sy.to_u64()
-    let y_lim = std.num.min(std.f32.ceil(ey).to_u64(), h)
-    if y_first >= y_lim {
-        return
-    }
+    let y_lim = std.f32.ceil(ey).to_u64()
     charge_work(mut work_left, y_lim - y_first, 0)?
     let stride = w + 2
     if y_first + 1 == y_lim {
@@ -897,7 +1043,6 @@ priv fn accumulate_segments(
     placement: Placement,
 ) fails { Error } {
     let w = placement.width.to_u64()
-    let h = placement.height.to_u64()
     let w_f = w.to_f32()
     let origin_x = placement.left.to_f64()
     let origin_y = placement.top.to_f64()
@@ -912,7 +1057,7 @@ priv fn accumulate_segments(
             x1: (seg.x1 - origin_x).to_f32(),
             y1: (seg.y1 - origin_y).to_f32(),
         }
-        raster_line(mut grid, w, h, w_f, shifted, mut work_left)?
+        raster_line(mut grid, w, w_f, shifted, mut work_left)?
     }
 }
 
@@ -954,8 +1099,8 @@ priv fn raster_finish(mut accum: [f32], mut out: [u8], w: u64, h: u64) -> bool {
 }
 
 /// Closes the active contour on `rasterizer.sink`, optionally dilates collected contours by
-/// `(rx, ry)` (caller ensures `rx >= 0`, `ry >= 0`, and at least one is positive in `.Contours`
-/// mode), and rasterizes the resulting segments into `out`.
+/// `(rx, ry)` (caller ensures `rx > 0.0` and `ry > 0.0` in `.Contours` mode), and rasterizes the
+/// resulting segments into `out`.
 priv fn rasterize_collected_into(
     mut rasterizer: Rasterizer,
     rx: f64,
@@ -972,6 +1117,7 @@ priv fn rasterize_collected_into(
             rasterizer.sink.contours.view_of(),
             rx,
             ry,
+            mut rasterizer.simplified,
             mut rasterizer.dilated,
             mut rasterizer.sink.segments,
         )?
@@ -1034,20 +1180,23 @@ pub fn Rasterizer.rasterize_into(
         || options.ink_luminance > 1.0 {
         fail Error { kind: .InvalidConfig, at: 0 }
     }
-    // units_per_em is validated to 16..=16_384, so dividing any finite positive f32 ppem in f64
-    // stays strictly positive and finite without overflow or underflow.
-    let scale = options.pixels_per_em.to_f64() / face.metrics().units_per_em.to_f64()
+    // units_per_em is validated to 16..=16_384; pass it separately so map_point multiplies in f64
+    // before a single division without overflow or underflow for any finite positive f32 ppem.
+    let pixels_per_em = options.pixels_per_em.to_f64()
+    let units_per_em = face.metrics().units_per_em.to_f64()
     let phase_x = options.subpixel_phase_x.to_f64() / SUBPIXEL_PHASE_DENOMINATOR.to_f64()
     let (rx, ry): (f32, f32) = match options.mode {
         .Smoothed => stem_darkening_radius(options.pixels_per_em, options.ink_luminance),
         .Crisp => (0.0, 0.0),
     }
-    let collect_mode: FlattenSink.Mode = if rx == 0.0 && ry == 0.0 {
+    // Skip dilation when either radius is zero (including subnormal ppem where ry underflows to
+    // 0.0 while rx stays positive) so isotropic scaling never divides by zero.
+    let collect_mode: FlattenSink.Mode = if rx == 0.0 || ry == 0.0 {
         .Segments
     } else {
         .Contours
     }
-    reset_flatten_sink(mut rasterizer.sink, scale, phase_x, collect_mode)
+    reset_flatten_sink(mut rasterizer.sink, pixels_per_em, units_per_em, phase_x, collect_mode)
     face.outline_into(glyph, mut rasterizer.outline, mut rasterizer.sink)?
     rasterize_collected_into(mut rasterizer, rx.to_f64(), ry.to_f64(), mut out)?
 }

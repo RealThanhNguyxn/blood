@@ -99,8 +99,10 @@ priv fn grown_height(cur: u16, need: u32, max_h: u16) -> u16 {
     h.to_u16()
 }
 
-/// Caller ensures `index < nodes.len()` and `nodes` contiguously partitions `[0, atlas_w)` with
-/// positive widths, so `x + pw <= atlas_w` guarantees the walk finishes before `nodes.len()`.
+/// Returns the lowest `y` at which a `pw x ph` rectangle fits within `atlas_w x atlas_h` starting
+/// at node `index`, or `.None` if it does not fit. Caller ensures `index < nodes.len()` and
+/// `nodes` contiguously partitions `[0, atlas_w)` with positive widths, so `x + pw <= atlas_w`
+/// guarantees the walk finishes before `nodes.len()`.
 priv fn skyline_fit(
     nodes: [Atlas.SkylineNode],
     index: u64,
@@ -165,20 +167,20 @@ priv fn skyline_best_fit(
     best
 }
 
-/// Inserts a placed span at `idx < nodes.len()`, trims covered nodes to its right, and merges
+/// Inserts a placed span at `index < nodes.len()`, trims covered nodes to its right, and merges
 /// newly adjacent equal-height segments.
 priv fn skyline_insert(
     mut nodes: Vec<Atlas.SkylineNode>,
-    idx: u64,
+    index: u64,
     x: u32,
     y: u32,
     pw: u32,
     ph: u32,
 ) {
     try {
-        nodes.insert_copy(idx, Atlas.SkylineNode { x, y: y + ph, width: pw })?
+        nodes.insert_copy(index, Atlas.SkylineNode { x, y: y + ph, width: pw })?
         let end_x = x + pw
-        let j = idx + 1
+        let j = index + 1
         while j < nodes.len() {
             let cur = nodes[j]
             if cur.x >= end_x {
@@ -193,9 +195,9 @@ priv fn skyline_insert(
             }
         }
         // Adjacent nodes before insertion already had distinct heights, so only the boundaries
-        // touching `idx` can now match.
-        let m = if idx > 0 { idx - 1 } else { 0 }
-        while m + 1 < nodes.len() && m <= idx {
+        // touching `index` can now match.
+        let m = if index > 0 { index - 1 } else { 0 }
+        while m + 1 < nodes.len() && m <= index {
             let a = nodes[m]
             let b = nodes[m + 1]
             if a.y == b.y {
@@ -206,7 +208,7 @@ priv fn skyline_insert(
             }
         }
     } catch {
-        // Unreachable: idx and every removed index are checked against nodes.len() above.
+        // Unreachable: index and every removed position are checked against nodes.len() above.
         NotFound {} => assert false
     }
 }
@@ -258,27 +260,27 @@ pub fn Atlas.page_count(atlas: Atlas) -> u16 { atlas.pages.len().to_u16() }
 
 /// Returns metadata for page `index`, or `.None` when out of range.
 pub fn Atlas.page(atlas: Atlas, index: u16) -> Option<Atlas.Page> {
-    let idx = index.to_u64()
-    if idx >= atlas.pages.len() {
+    let page_index = index.to_u64()
+    if page_index >= atlas.pages.len() {
         return .None
     }
     .Some(Atlas.Page {
         width: atlas.config.width,
-        height: atlas.pages[idx].height,
-        generation: atlas.pages[idx].generation,
-        last_used_frame: atlas.pages[idx].last_used_frame,
+        height: atlas.pages[page_index].height,
+        generation: atlas.pages[page_index].generation,
+        last_used_frame: atlas.pages[page_index].last_used_frame,
     })
 }
 
 /// Marks `page` as used on `frame` without regressing `last_used_frame`. Out-of-range page indices
 /// are ignored.
 pub fn Atlas.touch(mut atlas: Atlas, page: u16, frame: u64) {
-    let idx = page.to_u64()
-    if idx >= atlas.pages.len() {
+    let page_index = page.to_u64()
+    if page_index >= atlas.pages.len() {
         return
     }
-    let cur = atlas.pages[idx].last_used_frame
-    atlas.pages[idx].last_used_frame = std.num.max(cur, frame)
+    let cur = atlas.pages[page_index].last_used_frame
+    atlas.pages[page_index].last_used_frame = std.num.max(cur, frame)
 }
 
 /// Clears every existing page's skyline while preserving its allocated `height` and node capacity,
@@ -350,9 +352,9 @@ pub fn Atlas.place(mut atlas: Atlas, width: u16, height: u16, frame: u64) -> Opt
     let origin = Atlas.SkylineFit { index: 0, x: 0, y: 0 }
     if atlas.pages.len() < atlas.config.max_pages.to_u64() {
         let page_h = grown_height(atlas.config.initial_height, ph, max_h)
-        let page_idx = atlas.pages.len().to_u16()
+        let page_index = atlas.pages.len().to_u16()
         let fresh = new_page_state(atlas_w, page_h, frame)
-        let placed = commit_page_fit(mut fresh, page_idx, origin, width, height, pw, ph, frame)
+        let placed = commit_page_fit(mut fresh, page_index, origin, width, height, pw, ph, frame)
         atlas.pages.push(move fresh)
         return .Some(placed)
     }

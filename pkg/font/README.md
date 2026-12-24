@@ -80,33 +80,42 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
 }
 ```
 
-- **Analytic AA (`Rasterizer`):** scales coordinates, adds `subpixel_phase_x`, and flattens
-  quadratic and cubic `OutlineSink` curves with Wang's formula (`0.1` px tolerance) in `f64` Y-down
-  pixel space (preserving subpixel phase and flattening accuracy up to `MAX_OUTLINE_COORDINATE`),
-  then shifts segments by the integer bitmap origin in `f64` before accumulating exact signed
-  trapezoidal area into a reusable `f32` grid and running a fused row prefix-sum, `u8` quantization
-  (`clamp(|acc|, 0, 1) * 255 + 0.5`), and zeroing pass. `Placement` is Y-down relative to the
-  baseline origin (`top` is negative for ascenders, so `pen_y + placed.top` is the top row). Empty,
-  out-of-range, degenerate zero-area, and all-zero-coverage glyphs (whose quantized mask has no
-  non-zero byte, including tiny positive `pixels_per_em` that round to zero coverage) clear `out`
-  and return a zeroed `Placement`; any error leaves `out` untouched and never leaks a dirty
-  accumulator into later calls.
+- **Analytic AA (`Rasterizer`):** scales coordinates as `(coord * pixels_per_em) / units_per_em`
+  (exact `f32`-to-`f64` product before a single division, preserving exact integer pixel
+  boundaries), adds `subpixel_phase_x`, and flattens quadratic and cubic `OutlineSink` curves with
+  Wang's formula (`0.1` px tolerance) in `f64` Y-down pixel space (preserving subpixel phase and
+  flattening accuracy up to `MAX_OUTLINE_COORDINATE`), then shifts segments by the integer bitmap
+  origin in `f64` before accumulating exact signed trapezoidal area into a reusable `f32` grid and
+  running a fused row prefix-sum, `u8` quantization (`clamp(|acc|, 0, 1) * 255 + 0.5`), and zeroing
+  pass. `Placement` is Y-down relative to the baseline origin (`top` is negative for ascenders, so
+  `pen_y + placed.top` is the top row). Empty, out-of-range, degenerate zero-area, and
+  all-zero-coverage glyphs (whose quantized mask has no non-zero byte, including tiny positive
+  `pixels_per_em` that round to zero coverage) clear `out` and return a zeroed `Placement`; any
+  error leaves `out` untouched and never leaks a dirty accumulator into later calls.
 - **Stem darkening (`RenderingMode`):** `.Crisp` rasterizes the scaled outline directly.
-  `.Smoothed` (default) applies clean-room parametric geometric outline dilation in `f64` using the
-  glyph's global signed-area winding (expanding outer contours and shrinking opposite-winding holes,
-  with miters clamped to `1.5` and near-180-degree hairpins guarded). When dilating, collinear
-  zero-area contours are skipped, non-collinear zero-area contours (such as symmetric bowties) are
-  emitted undilated, and tiny or thin counters that collapse or invert under inward offsetting are
-  dropped so they stay filled. The per-side radius ramps from `0` at `0` ppem to `(0.11, 0.08)` px
-  on `8..=18` ppem, tapers linearly to `0` at `48` ppem, and scales by `1.0 - 0.6 * ink_luminance`
-  for linear `ink_luminance` in `[0.0, 1.0]`.
+  `.Smoothed` (default) applies clean-room parametric geometric outline dilation in `f64` when both
+  per-side radii are positive, using a winding-number-preserving offset (Chen and McMains 2005) in
+  isotropic `(x / rx, y / ry)` space oriented by the glyph's compensated global signed-area winding.
+  During dilation, collinear contours (within a coordinate-scaled tolerance) are skipped
+  unconditionally; when total signed area falls within its rounding-error bound, or for a single
+  non-collinear contour within its error bound (such as a symmetric bowtie), contours are emitted
+  undilated. Remaining contours strip forward-collinear vertices in `O(n)` time so offsetting is
+  invariant under straight-edge subdivision, then expand outer contours and shrink opposite-winding
+  holes with one rule: convex corners use miters up to `1.5` (otherwise a clamped 3-vertex fan), and
+  concave corners use a single trimmed miter when the trim fits within half of each incident edge
+  (with `1 + dot >= 0.05`) or a 3-vertex `p_a -> v -> p_b` join otherwise (including 180-degree
+  folds). Collapsed counters, thin arms, and narrow ink traps retain `|winding| >= 1` and stay
+  filled while surviving lobes stay open; because the analytic accumulator integrates signed
+  winding, overlapping `|winding| >= 2` ribbons inside a partially covered pixel can slightly
+  over-darken that pixel toward `255`. The per-side radius ramps from `0` at `0` ppem to
+  `(0.11, 0.08)` px on `8..=18` ppem, tapers linearly to `0` at `48` ppem, and scales by
+  `1.0 - 0.6 * ink_luminance` for linear `ink_luminance` in `[0.0, 1.0]`.
 - **Subpixel bins:** `subpixel_bin_count` selects `4` bins below `20` ppem, `2` below `40` ppem,
   and `1` at `40` ppem or above (or for non-finite/`<= 0` sizes). `quantize_subpixel_x` rounds in
   `f64` (ties toward `+infinity`, carrying `bin == bins` into `pixel_x + 1`) to `(pixel_x, phase)`
   with `phase` in `1 / SUBPIXEL_PHASE_DENOMINATOR` (`1/60`) px. It returns `.None` when `x` is
-  non-finite
-  or its rounded integer pixel falls outside `i32`; non-positive or non-finite `pixels_per_em`
-  selects `1` bin (matching `subpixel_bin_count`).
+  non-finite or its rounded integer pixel falls outside `i32`; non-positive or non-finite
+  `pixels_per_em` selects `1` bin (matching `subpixel_bin_count`).
 - **Atlas (`Atlas`):** metadata-only, growable, multi-page skyline bottom-left allocator
   (`Atlas.Config {}` defaults: `2048 x 128` initial page, `2048` max height, `8` max pages, `1` px
   right/bottom padding; invalid `Atlas.Config` fails with `Error.Kind.InvalidConfig`).
@@ -137,7 +146,9 @@ if font.quantize_subpixel_x(pen_x, 14.0) is .Some((px, phase)) {
 - `MAX_COMPOUND_COMPONENTS = 1024`
 - `MAX_OUTLINE_POINTS = 65_536`
 - `MAX_OUTLINE_COORDINATE = 67_108_864.0` (also enforced on scaled and dilated raster coordinates)
-- `MAX_SEGMENTS = 262_144` (flattened line segments per glyph across all contours and curves)
+- `MAX_SEGMENTS = 262_144` (flattened outline segments per glyph across all contours and curves;
+  `.Smoothed` join expansion emits at most 3 vertices per flattened vertex, and total scanline and
+  cell-crossing work remains capped by `MAX_RASTER_WORK`)
 - `MAX_DIMENSION_PIXELS = 4096` (max bitmap width/height and max `Atlas.Config` width/max height)
 - `MAX_BITMAP_PIXELS = 4_194_304` (max `width * height`, 4 MiB R8)
 - `MAX_RASTER_WORK = 16_777_216` (max scanline row and cell-crossing steps per glyph)

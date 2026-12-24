@@ -328,7 +328,7 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     let rasterizer = Rasterizer.new()
     let out: Vec<u8> = []
     let k: f32 = 5.522_847_5
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 0.0, .Segments)
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0.0, .Segments)
     OutlineSink.move_to(mut rasterizer.sink, 10.0, 0.0)
     OutlineSink.cubic_to(mut rasterizer.sink, 10.0 - k, 0.0, 0.0, 10.0 - k, 0.0, 10.0)
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 10.0 + k, 10.0 - k, 20.0, 10.0, 20.0)
@@ -344,12 +344,15 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     let area = ink_sum(out.view_of()).to_f64() / 255.0
     assert std.f64.abs(area - std.f64.PI * 100.0) < 4.5
 
-    // Collinear cubic emits one segment; zero-length commands emit none; move_to closes implicitly.
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 0.0, .Contours)
+    // Collinear cubic emits one segment; zero-length commands emit none; near-duplicate steps are
+    // deduplicated (placed after cubic_to so the cubic starts at exact (0, 0)); move_to closes.
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0.0, .Contours)
     OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
     OutlineSink.line_to(mut rasterizer.sink, 0.0, 0.0)
-    OutlineSink.line_to(mut rasterizer.sink, 1.0e-6, 0.0)
+    assert rasterizer.sink.segment_count == 0
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 2.0, 0.0, 4.0, 0.0, 6.0)
+    assert rasterizer.sink.segment_count == 1
+    OutlineSink.line_to(mut rasterizer.sink, 1.0e-6, 6.0)
     OutlineSink.line_to(mut rasterizer.sink, 6.0, 0.0)
     OutlineSink.line_to(mut rasterizer.sink, 0.0, 1.0e-6)
     // Next move_to implicitly closes the first contour; second contour has < 3 verts so is dropped.
@@ -362,7 +365,7 @@ test "flattens cubic contours via private OutlineSink and enforces close and bud
     assert rasterizer.sink.contours[0].end == 3
 
     // Exceeding remaining MAX_SEGMENTS in cubic_to fails immediately without pushing.
-    reset_flatten_sink(mut rasterizer.sink, 1.0, 0.0, .Segments)
+    reset_flatten_sink(mut rasterizer.sink, 1.0, 1.0, 0.0, .Segments)
     OutlineSink.move_to(mut rasterizer.sink, 0.0, 0.0)
     rasterizer.sink.segment_count = MAX_SEGMENTS - 2
     OutlineSink.cubic_to(mut rasterizer.sink, 0.0, 100.0, 100.0, 100.0, 100.0, 0.0)
@@ -442,7 +445,8 @@ test "rasterizes hollow rings identically for CW and CCW and darkens both edges"
 test "applies stem darkening curve across luminance and ppem and clamps sharp miters" {
     let gs: Vec<Vec<u8>> = []
     gs.push(rect_glyph(0, 0, 20, 20))
-    // Acute ~21.6 deg tip at (10.5, 2) px (denom ~0.07 > 0.05): unclamped 11.09, clamped 10.665.
+    // Acute ~21.6 deg tip at (10.5, 2) px (~29.4 deg isotropic, denom ~0.128): unclamped 10.934,
+    // clamped 10.665.
     gs.push(simple_glyph([0, 0, 21], [0, 8, 4], [1, 1, 1]))
     // Exact 180-degree fold at (10, 4) px: n0 + n1 == (0, 0), so tip must not jump outward.
     gs.push(simple_glyph([0, 0, 20, 8, 8], [0, 8, 8, 8, 0], [1, 1, 1, 1, 1]))
@@ -508,32 +512,28 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
     assert pt_c.width <= 2 && pt_c.height <= 2
     assert ink_sum(a.view_of()) > ink_sum(b.view_of())
 
-    // Acute angle miter clamp (denom > 0.05): clamped tip reaches 10.665 (col 10 coverage 11, vs
-    // 6 crisp and 28 unclamped); shifted +0.25 px it reaches 10.915 (col 10 coverage 21, col 11
-    // stays 0, whereas an unclamped 11.34 tip inks col 11).
+    // Acute angle miter clamp (denom * 1.5^2 < 2): clamped 3-vertex fan reaches 10.665 (col 10
+    // coverage 19, vs 6 crisp and 21 unclamped); shifted +0.25 px it reaches 10.915 (col 10
+    // coverage 31, exclusive right edge 11, whereas an unclamped 11.184 tip extends into col 11).
     let smooth14 = Rasterizer.Options { pixels_per_em: 14.0, mode: .Smoothed }
     let pa = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth14, mut a)?
     assert pa.left + pa.width.to_i32() == 11
-    assert pixel_at(a.view_of(), pa, 10, -3) == 11
-    assert pixel_at(a.view_of(), pa, 10, -2) == 11
-    assert pixel_at(a.view_of(), pa, 11, -3) == 0
-    assert pixel_at(a.view_of(), pa, 11, -2) == 0
+    assert pixel_at(a.view_of(), pa, 10, -3) == 19
+    assert pixel_at(a.view_of(), pa, 10, -2) == 19
     let smooth14_q = Rasterizer.Options {
         pixels_per_em: 14.0, subpixel_phase_x: 15, mode: .Smoothed,
     }
     let pa_q = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth14_q, mut a)?
     assert pa_q.left + pa_q.width.to_i32() == 11
-    assert pixel_at(a.view_of(), pa_q, 10, -3) == 21
-    assert pixel_at(a.view_of(), pa_q, 10, -2) == 21
-    assert pixel_at(a.view_of(), pa_q, 11, -3) == 0
-    assert pixel_at(a.view_of(), pa_q, 11, -2) == 0
-    // Exact 180-degree fold (denom == 0) does not extend into col 10.
+    assert pixel_at(a.view_of(), pa_q, 10, -3) == 31
+    assert pixel_at(a.view_of(), pa_q, 10, -2) == 31
+    // Exact 180-degree fold (turn == 0, dot == -1) caps at x = 10 without extending into col 10.
     let pf = rasterizer.rasterize_into(face, GlyphId.from_u16(2), smooth14, mut a)?
     assert pf.left + pf.width.to_i32() == 10
-    assert pixel_at(a.view_of(), pf, 10, -5) == 0
-    assert pixel_at(a.view_of(), pf, 10, -4) == 0
+    assert pixel_at(a.view_of(), pf, 9, -5) == 20
+    assert pixel_at(a.view_of(), pf, 9, -4) == 20
 
-    // Near-180-degree hairpin (denom <= 0.05): upem = 1792, ppem = 14 gives exact scale 1/128.
+    // Near-180-degree hairpin (denom ~ 0): upem = 1792, ppem = 14 gives exact scale 1/128.
     let hp_gs: Vec<Vec<u8>> = []
     hp_gs.push(simple_glyph([0, 0, 1280], [0, 2, 1], [1, 1, 1]))
     let hp_raw = font_from_glyphs(hp_gs, 1792)
@@ -543,7 +543,7 @@ test "applies stem darkening curve across luminance and ppem and clamps sharp mi
     assert php.left + php.width.to_i32() == 11
     assert php.height <= 2
     assert ink_sum(a.view_of()) > 0
-    assert pixel_at(a.view_of(), php, 11, -1) == 0
+    assert pixel_at(a.view_of(), php, 10, -1) > 0
 }
 
 test "does not create spurious ink from degenerate contours when smoothing" {
@@ -611,6 +611,69 @@ test "does not create spurious ink from degenerate contours when smoothing" {
     assert pixel_at(out.view_of(), p_bt, 9, -2) == 255
 }
 
+test "handles non-binary zero-total-area glyphs and far collinear contours when smoothing" {
+    let rasterizer = Rasterizer.new()
+    let crisp_out: Vec<u8> = []
+    let smooth_out: Vec<u8> = []
+    let extra_out: Vec<u8> = []
+
+    // Oppositely wound equal-area rectangles at non-binary scale (1000 upem, 14 ppem) have slight
+    // f64 shoelace drift; both must stay undilated and match Crisp rather than erasing one.
+    let z_gs: Vec<Vec<u8>> = []
+    z_gs.push(multi_glyph(
+        [3, 7],
+        [0, 0, 10, 10, 100, 110, 110, 100],
+        [0, 500, 500, 0, 0, 0, 500, 500],
+        [1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    // Same zero-total-area pair plus a distant collinear contour skipped by the fallback path.
+    z_gs.push(multi_glyph(
+        [3, 7, 10],
+        [0, 0, 10, 10, 100, 110, 110, 100, 500, 700, 900],
+        [0, 500, 500, 0, 0, 0, 500, 500, 0, 200, 400],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    let z_raw = font_from_glyphs(z_gs, 1000)
+    let z_face = Face.from_bytes(z_raw.view_of())?
+    let crisp14 = Rasterizer.Options { pixels_per_em: 14.0, mode: .Crisp }
+    let smooth14 = Rasterizer.Options { pixels_per_em: 14.0, mode: .Smoothed }
+    let p_zc = rasterizer.rasterize_into(z_face, GlyphId.from_u16(0), crisp14, mut crisp_out)?
+    let p_zs = rasterizer.rasterize_into(z_face, GlyphId.from_u16(0), smooth14, mut smooth_out)?
+    assert p_zc == Placement { left: 0, top: -7, width: 2, height: 7 }
+    assert p_zs == p_zc
+    assert smooth_out == crisp_out
+    assert pixel_at(smooth_out.view_of(), p_zs, 0, -1) > 0
+    assert pixel_at(smooth_out.view_of(), p_zs, 1, -1) > 0
+    let p_zcol = rasterizer.rasterize_into(z_face, GlyphId.from_u16(1), smooth14, mut extra_out)?
+    assert p_zcol == p_zc
+    assert extra_out == crisp_out
+
+    // Far collinear contour at 100 upem, 16 ppem (~4096 px): skipped unconditionally even with
+    // non-zero f64 mapping residual, both alone and alongside a CW square.
+    let far_gs: Vec<Vec<u8>> = []
+    far_gs.push(simple_glyph([25_601, 25_602, 25_603], [25_602, 25_603, 25_604], [1, 1, 1]))
+    far_gs.push(rect_glyph(0, 0, 100, 100))
+    far_gs.push(multi_glyph(
+        [3, 6],
+        [0, 0, 100, 100, 25_601, 25_602, 25_603],
+        [0, 100, 100, 0, 25_602, 25_603, 25_604],
+        [1, 1, 1, 1, 1, 1, 1],
+    ))
+    let far_raw = font_from_glyphs(far_gs, 100)
+    let far_face = Face.from_bytes(far_raw.view_of())?
+    let smooth16 = Rasterizer.Options { pixels_per_em: 16.0, mode: .Smoothed }
+    let zero = Placement { left: 0, top: 0, width: 0, height: 0 }
+    extra_out.clear()
+    extra_out.push_bytes(SENTINEL[0..5])
+    let p_far = rasterizer.rasterize_into(far_face, GlyphId.from_u16(0), smooth16, mut extra_out)?
+    assert p_far == zero
+    assert extra_out.is_empty()
+    let p_sq = rasterizer.rasterize_into(far_face, GlyphId.from_u16(1), smooth16, mut smooth_out)?
+    let p_both = rasterizer.rasterize_into(far_face, GlyphId.from_u16(2), smooth16, mut extra_out)?
+    assert p_both == p_sq
+    assert extra_out == smooth_out
+}
+
 test "collapses tiny and thin counters instead of inverting them when smoothing" {
     // upem = 1792, ppem = 14 gives exact scale 1/128; outer square is 10 x 10 px.
     let on8: [u8; 8] = [1, 1, 1, 1, 1, 1, 1, 1]
@@ -639,13 +702,27 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
         [0, 1280, 1280, 0, 384, 380, 892, 896],
         on8[0..8],
     ))
-    // Normal 4 x 4 px counter [3, 7]^2.
+    // Normal 4 x 4 px counter [3, 7]^2, plus redundant collinear vertices 1/128 px from a corner
+    // (interior and straddling the contour seam) to verify straight-edge subdivision invariance.
     gs.push(ring_glyph(1280, 384, 896, .Clockwise))
+    gs.push(multi_glyph(
+        [3, 8],
+        [0, 0, 1280, 1280, 384, 385, 896, 896, 384],
+        [0, 1280, 1280, 0, 384, 384, 384, 896, 896],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    gs.push(multi_glyph(
+        [3, 9],
+        [0, 0, 1280, 1280, 386, 896, 896, 384, 384, 385],
+        [0, 1280, 1280, 0, 384, 384, 896, 896, 384, 384],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
     let raw = font_from_glyphs(gs, 1792)
     let face = Face.from_bytes(raw.view_of())?
     let rasterizer = Rasterizer.new()
     let solid: Vec<u8> = []
     let out: Vec<u8> = []
+    let sub_out: Vec<u8> = []
     let crisp_out: Vec<u8> = []
     let smooth = Rasterizer.Options { pixels_per_em: 14.0, mode: .Smoothed }
     let crisp = Rasterizer.Options { pixels_per_em: 14.0, mode: .Crisp }
@@ -670,6 +747,7 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
 
     let _ = rasterizer.rasterize_into(face, GlyphId.from_u16(5), crisp, mut crisp_out)?
     let p_norm = rasterizer.rasterize_into(face, GlyphId.from_u16(5), smooth, mut out)?
+    let norm_segs = rasterizer.sink.segments.len()
     assert pixel_at(out.view_of(), p_norm, 5, -5) == 0
     assert pixel_at(out.view_of(), p_norm, 3, -5) > 0
     assert pixel_at(out.view_of(), p_norm, 6, -5) > 0
@@ -677,12 +755,19 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
     assert pixel_at(out.view_of(), p_norm, 5, -4) > 0
     let norm_ink = ink_sum(out.view_of())
     assert norm_ink > ink_sum(crisp_out.view_of()) && norm_ink < solid_ink
+    let norm_sub_gids: [u16; 2] = [6, 7]
+    for gid in norm_sub_gids {
+        let p_sub = rasterizer.rasterize_into(face, GlyphId.from_u16(gid), smooth, mut sub_out)?
+        assert p_sub == p_norm
+        assert sub_out == out
+        assert rasterizer.sink.segments.len() == norm_segs
+    }
 
-    // Both-axis inversion into a smaller same-sign polygon (bw > 2*rx and bh > 2*ry):
-    // upem = 14_336, ppem = 14 gives exact scale 1/1024; center (4608, 4608) is (4.5, 4.5) px.
+    // Counters wider than (2*rx, 2*ry) that would invert into a smaller same-sign polygon under
+    // naive miter offsetting: upem = 14_336, ppem = 14 (1/1024 px/unit), center (4.5, 4.5) px.
     let fine_gs: Vec<Vec<u8>> = []
     fine_gs.push(rect_glyph(0, 0, 10_240, 10_240))
-    // Rhombus dx = 113/1024 (bw ~ 0.2207), dy = 82/1024 (bh ~ 0.1602): (4, -5) is 254 if kept.
+    // Rhombus dx = 113/1024 (bw ~ 0.2207), dy = 82/1024 (bh ~ 0.1602).
     fine_gs.push(multi_glyph(
         [3, 7],
         [0, 0, 10_240, 10_240, 4721, 4608, 4495, 4608],
@@ -696,6 +781,25 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
         [0, 10_240, 10_240, 0, 4608, 4721, 4608, 4495],
         on8[0..8],
     ))
+    // Unsubdivided, collinearly subdivided, and 1-unit-perturbed diamond counters.
+    fine_gs.push(multi_glyph(
+        [3, 7],
+        [0, 0, 10_240, 10_240, 4722, 4608, 4494, 4608],
+        [0, 10_240, 10_240, 0, 4608, 4692, 4608, 4524],
+        on8[0..8],
+    ))
+    fine_gs.push(multi_glyph(
+        [3, 8],
+        [0, 0, 10_240, 10_240, 4722, 4703, 4608, 4494, 4608],
+        [0, 10_240, 10_240, 0, 4608, 4622, 4692, 4608, 4524],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    fine_gs.push(multi_glyph(
+        [3, 8],
+        [0, 0, 10_240, 10_240, 4722, 4703, 4608, 4494, 4608],
+        [0, 10_240, 10_240, 0, 4608, 4623, 4692, 4608, 4524],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
     let fine_raw = font_from_glyphs(fine_gs, 14_336)
     let fine_face = Face.from_bytes(fine_raw.view_of())?
     let p_fsolid = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(0), smooth, mut solid)?
@@ -705,8 +809,58 @@ test "collapses tiny and thin counters instead of inverting them when smoothing"
         assert pf == p_fsolid
         assert out == solid
         assert pixel_at(out.view_of(), pf, 4, -5) == 255
-        assert rasterizer.sink.segments.len() == 2
     }
+    let p_d4 = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(3), smooth, mut out)?
+    let d4_segs = rasterizer.sink.segments.len()
+    let p_d5 = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(4), smooth, mut sub_out)?
+    assert p_d5 == p_d4
+    assert sub_out == out
+    assert rasterizer.sink.segments.len() == d4_segs
+    assert pixel_at(sub_out.view_of(), p_d5, 4, -5) == 255
+    let p_pert = rasterizer.rasterize_into(fine_face, GlyphId.from_u16(5), smooth, mut sub_out)?
+    assert p_pert == p_fsolid
+    assert sub_out == solid
+    assert pixel_at(sub_out.view_of(), p_pert, 4, -5) == 255
+}
+
+test "fills collapsed counter arms and necks while keeping surviving lobes open" {
+    // upem = 1792, ppem = 14 gives exact scale 1/128 (128 units/px); outer square is 10 x 10 px.
+    let gs: Vec<Vec<u8>> = []
+    // L-shaped CCW counter: (1,1), (9,1), (9,1.03125), (2,1.03125), (2,2), (1,2) in Y-up px.
+    gs.push(multi_glyph(
+        [3, 9],
+        [0, 0, 1280, 1280, 128, 1152, 1152, 256, 256, 128],
+        [0, 1280, 1280, 0, 128, 128, 132, 132, 256, 256],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    // Dumbbell CCW counter: [1,3]x[1,3] and [5,7]x[1,3] joined by [3,5]x[2,2.03125] in Y-up px.
+    gs.push(multi_glyph(
+        [3, 15],
+        [0, 0, 1280, 1280, 128, 384, 384, 640, 640, 896, 896, 640, 640, 384, 384, 128],
+        [0, 1280, 1280, 0, 128, 128, 256, 256, 128, 128, 384, 384, 260, 260, 384, 384],
+        [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    ))
+    let raw = font_from_glyphs(gs, 1792)
+    let face = Face.from_bytes(raw.view_of())?
+    let rasterizer = Rasterizer.new()
+    let crisp_out: Vec<u8> = []
+    let smooth_out: Vec<u8> = []
+    let crisp = Rasterizer.Options { pixels_per_em: 14.0, mode: .Crisp }
+    let smooth = Rasterizer.Options { pixels_per_em: 14.0, mode: .Smoothed }
+
+    let p_lc = rasterizer.rasterize_into(face, GlyphId.from_u16(0), crisp, mut crisp_out)?
+    let p_ls = rasterizer.rasterize_into(face, GlyphId.from_u16(0), smooth, mut smooth_out)?
+    assert pixel_at(crisp_out.view_of(), p_lc, 5, -2) < 255
+    assert pixel_at(smooth_out.view_of(), p_ls, 5, -2) == 255
+    let lobe = pixel_at(smooth_out.view_of(), p_ls, 1, -2)
+    assert lobe > 0 && lobe < 128
+
+    let p_dc = rasterizer.rasterize_into(face, GlyphId.from_u16(1), crisp, mut crisp_out)?
+    let p_ds = rasterizer.rasterize_into(face, GlyphId.from_u16(1), smooth, mut smooth_out)?
+    assert pixel_at(crisp_out.view_of(), p_dc, 3, -3) < 255
+    assert pixel_at(smooth_out.view_of(), p_ds, 3, -3) == 255
+    assert pixel_at(smooth_out.view_of(), p_ds, 1, -2) < 100
+    assert pixel_at(smooth_out.view_of(), p_ds, 6, -2) < 100
 }
 
 test "preserves subpixel phase for far-origin glyphs" {
@@ -748,6 +902,34 @@ test "preserves subpixel phase for far-origin glyphs" {
         assert out[base + 1024] == 64
         row += 1
     }
+}
+
+test "preserves exact integer pixel boundaries at non-binary scales" {
+    let rasterizer = Rasterizer.new()
+    let out: Vec<u8> = []
+    let gid = GlyphId.from_u16(0)
+
+    // Pre-dividing 4096 / 49 would round 49 * scale below 4096 and falsely span 4097 px.
+    let wide_gs: Vec<Vec<u8>> = []
+    wide_gs.push(rect_glyph(49, 0, 98, 1))
+    let wide_raw = font_from_glyphs(wide_gs, 49)
+    let wide_face = Face.from_bytes(wide_raw.view_of())?
+    let p_wide = rasterizer.rasterize_into(
+        wide_face, gid, Rasterizer.Options { pixels_per_em: 4096.0, mode: .Crisp }, mut out,
+    )?
+    assert p_wide == Placement { left: 4096, top: -84, width: 4096, height: 84 }
+
+    // Pre-dividing 14 / 100 would round 100 * scale above 14 and produce a 15 x 15 bitmap.
+    let sq_gs: Vec<Vec<u8>> = []
+    sq_gs.push(rect_glyph(0, 0, 100, 100))
+    let sq_raw = font_from_glyphs(sq_gs, 100)
+    let sq_face = Face.from_bytes(sq_raw.view_of())?
+    let p_sq = rasterizer.rasterize_into(
+        sq_face, gid, Rasterizer.Options { pixels_per_em: 14.0, mode: .Crisp }, mut out,
+    )?
+    assert p_sq == Placement { left: 0, top: -14, width: 14, height: 14 }
+    assert out.len() == 196
+    assert ink_sum(out.view_of()) == 196 * 255
 }
 
 test "handles compound, empty, degenerate, out-of-range, and non-TrueType glyphs" {
@@ -897,6 +1079,16 @@ test "rejects invalid raster options without touching output buffer" {
         assert rasterizer.rasterize_into(face, gid, opts, mut out)? == zero
         assert out.is_empty()
     }
+    // Subnormal ppem where ry underflows to 0.0 while rx stays positive skips isotropic dilation.
+    let split_ppem = std.f32.from_bits(40)
+    let (split_rx, split_ry) = stem_darkening_radius(split_ppem, 0.0)
+    assert split_rx > 0.0 && split_ry == 0.0
+    out.clear()
+    out.push_bytes(SENTINEL[0..5])
+    let split_opts = Rasterizer.Options { pixels_per_em: split_ppem, mode: .Smoothed }
+    assert rasterizer.rasterize_into(face, gid, split_opts, mut out)? == zero
+    assert out.is_empty()
+    assert rasterizer.sink.mode is .Segments
 
     let bad_phases: [u8; 2] = [60, 255]
     for phase in bad_phases {
