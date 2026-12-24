@@ -140,8 +140,14 @@ priv fn validate_raw_json_string_body(raw: [u8]) fails { Error } {
             i += 1
         }
     }
-    if first_high is .Some(fh) && !std.bytes.is_valid_utf8_range(raw, fh, n) {
-        fail parse_err("invalid UTF-8 in raw JSON string id", fh)
+    if first_high is .Some(high_start) {
+        try {
+            std.bytes.validate_utf8(raw[high_start..n])?
+        } catch {
+            std.Malformed { at } => {
+                fail parse_err("invalid UTF-8 in raw JSON string id", high_start + at)
+            },
+        }
     }
 }
 

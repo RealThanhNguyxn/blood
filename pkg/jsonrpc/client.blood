@@ -22,48 +22,31 @@ pub fn Client.Config.default() -> Client.Config {
 pub struct Client {
     priv config: Client.Config,
     priv next_id: i64,
-    /// Inline single-slot cache for the common 1-in-flight integer request path (avoids hash-map
-    /// probes on sequential RPC calls while preserving full duplicate-ID tracking across spills).
+    /// Inline single-slot cache for the common 1-in-flight integer request path (avoids B-tree
+    /// lookups on sequential RPC calls while preserving full duplicate-ID tracking across spills).
     priv has_fast_int: bool,
     priv fast_int_id: i64,
-    priv pending_int: std.SecureMap<i64, u8>,
-    priv pending_str: std.SecureMap<str, u8>,
+    priv pending_int: std.BTreeSet<i64>,
+    priv pending_str: std.BTreeSet<str>,
     priv pending_null: bool,
     priv pending_total: u64,
     priv response_scratch: Vec<ResponseSpan>,
 }
 
-priv fn default_pending_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([0; 16])
-}
-
 /// Creates a `Client` with default configuration (sequential IDs starting at `1`, `4096` max pending).
-///
-/// Pending ID tables use `std.SecureMap` keyed by `hash_key`. The default is a fixed zero key so
-/// `pkg/jsonrpc` stays capability-free (`caps: []`); callers handling untrusted peer IDs should
-/// supply a per-client random `std.crypto.SipKey` (for example from `std.crypto.SipKey.random()`).
-pub fn Client.new(
-    hash_key: std.crypto.SipKey = default_pending_key(),
-) -> Client {
-    Client.with_config(Client.Config.default(), hash_key)
+pub fn Client.new() -> Client {
+    Client.with_config(Client.Config.default())
 }
 
-/// Creates a `Client` with explicit `config` and optional `hash_key` for its pending-ID
-/// `std.SecureMap` tables.
-///
-/// The default `hash_key` is a fixed zero key so `pkg/jsonrpc` stays capability-free (`caps: []`);
-/// callers handling untrusted peer IDs should supply a per-client random `std.crypto.SipKey`.
-pub fn Client.with_config(
-    config: Client.Config,
-    hash_key: std.crypto.SipKey = default_pending_key(),
-) -> Client {
+/// Creates a `Client` with explicit `config`.
+pub fn Client.with_config(config: Client.Config) -> Client {
     Client {
         config,
         next_id: config.initial_id,
         has_fast_int: false,
         fast_int_id: 0i64,
-        pending_int: std.SecureMap.with_key(hash_key),
-        pending_str: std.SecureMap.with_key(hash_key),
+        pending_int: std.BTreeSet.new(),
+        pending_str: std.BTreeSet.new(),
         pending_null: false,
         pending_total: 0u64,
         response_scratch: [],
@@ -80,7 +63,7 @@ pub fn Client.pending_count(c: Client) -> u64 {
 pub fn Client.is_pending(c: Client, id: Id) -> bool {
     match id {
         .Int(value) => c.is_int_pending(value),
-        .Str(value) => c.pending_str.contains_str(value),
+        .Str(value) => c.pending_str.contains(value),
         .Null => c.pending_null,
     }
 }
@@ -93,10 +76,10 @@ pub fn Client.cancel(mut c: Client, id: Id) -> bool {
                 c.has_fast_int = false
                 true
             } else {
-                c.pending_int.remove(value) is .Some(_)
+                c.pending_int.remove(value)
             }
         },
-        Id.Str { value } => c.pending_str.remove(value) is .Some(_),
+        .Str(value) => c.pending_str.remove(value),
         Id.Null => {
             let had: bool = c.pending_null
             c.pending_null = false
@@ -165,7 +148,7 @@ priv fn Client.reserve_id(mut c: Client) -> i64 fails { Error } {
         c.has_fast_int = true
         c.fast_int_id = id
     } else {
-        c.pending_int.insert(id, 1u8)
+        let _ = c.pending_int.insert(id)
     }
     c.pending_total += 1u64
     id
@@ -184,14 +167,14 @@ priv fn Client.track_id(mut c: Client, id: Id) fails { Error } {
                 c.has_fast_int = true
                 c.fast_int_id = value
             } else {
-                c.pending_int.insert(value, 1u8)
+                let _ = c.pending_int.insert(value)
             }
         },
         Id.Str { value } => {
-            if c.pending_str.contains_str(value) {
+            if c.pending_str.contains(value) {
                 fail Error { kind: .DuplicateId, code: 0i32, message: "request id already pending", data: .None, at: 0u64 }
             }
-            c.pending_str.insert(value.clone(), 1u8)
+            let _ = c.pending_str.insert(value.clone())
         },
         Id.Null => {
             if c.pending_null {
@@ -231,7 +214,7 @@ priv fn Client.peek_track_id(c: Client, id: Id) fails { Error } {
             }
         },
         Id.Str { value } => {
-            if c.pending_str.contains_str(value) {
+            if c.pending_str.contains(value) {
                 fail Error { kind: .DuplicateId, code: 0i32, message: "request id already pending", data: .None, at: 0u64 }
             }
         },
@@ -252,7 +235,7 @@ priv fn Client.claim_id_view(mut c: Client, id: IdView) -> bool fails { Error } 
                 if c.pending_total > 0u64 { c.pending_total -= 1u64 }
                 return true
             }
-            if !c.pending_int.is_empty() && c.pending_int.remove(value) is .Some(_) {
+            if !c.pending_int.is_empty() && c.pending_int.remove(value) {
                 if c.pending_total > 0u64 { c.pending_total -= 1u64 }
                 true
             } else {
@@ -275,7 +258,7 @@ priv fn Client.claim_id_view(mut c: Client, id: IdView) -> bool fails { Error } 
             let owned: Id = id.to_id()?
             match owned {
                 Id.Str { value } => {
-                    if c.pending_str.remove(value) is .Some(_) {
+                    if c.pending_str.remove(value) {
                         if c.pending_total > 0u64 { c.pending_total -= 1u64 }
                         true
                     } else {
@@ -474,7 +457,7 @@ priv fn Client.restore_claimed_id(mut c: Client, id: IdView) {
                 c.has_fast_int = true
                 c.fast_int_id = value
             } else {
-                c.pending_int.insert(value, 1u8)
+                let _ = c.pending_int.insert(value)
             }
             c.pending_total += 1u64
         },
@@ -488,7 +471,7 @@ priv fn Client.restore_claimed_id(mut c: Client, id: IdView) {
             let owned_opt: Option<Id> = try { .Some(id.to_id()?) } catch { Error { .. } => .None }
             match owned_opt {
                 .Some(Id.Str { value }) => {
-                    c.pending_str.insert(value, 1u8)
+                    let _ = c.pending_str.insert(value)
                     c.pending_total += 1u64
                 },
                 _ => (),

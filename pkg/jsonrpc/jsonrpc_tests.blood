@@ -1586,14 +1586,12 @@ test "response parsers validate full JSON syntax before reporting InvalidRespons
     assert view_missing && view_scalar && view_broken && view_trailing
 }
 
-test "Client keyed SecureMap tracks int and string IDs past small mode" {
-    let key_a: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0x11; 16])
-    let key_b: std.crypto.SipKey = std.crypto.SipKey.from_bytes([0x22; 16])
-    let cli_a: Client = Client.new(key_a)
-    let cli_b: Client = Client.with_config(Client.Config { max_pending: 32, initial_id: 100 }, key_b)
+test "Client BTreeSet tracks int, string, escaped-string, and null IDs" {
+    let cli_a: Client = Client.new()
+    let cli_b: Client = Client.with_config(Client.Config { max_pending: 10, initial_id: 100 })
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
 
-    // Populate 8 integer IDs and 8 string IDs (past SecureMap small-mode threshold of 4).
+    // Populate 8 integer IDs and 8 string IDs.
     let int_ids: Vec<Id> = []
     for _ in 0..8 {
         buf.clear()
@@ -1652,6 +1650,32 @@ test "Client keyed SecureMap tracks int and string IDs past small mode" {
         Error { kind, .. } => kind is .UnknownId,
     }
     assert unknown_long && cli_b.pending_count() == 8
+
+    // Track an escaped string ID and a null ID, then verify max_pending is enforced.
+    buf.clear()
+    cli_b.call_with_id_no_params_into(Id.str("line\none"), "ping", mut buf)?
+    buf.clear()
+    cli_b.call_with_id_no_params_into(Id.null(), "ping", mut buf)?
+    assert cli_b.pending_count() == 10
+    let limit_exceeded: bool = try {
+        buf.clear()
+        let _ = cli_b.call_no_params_into("ping", mut buf)?
+        false
+    } catch {
+        Error { kind, .. } => kind is .PendingLimitExceeded,
+    }
+    assert limit_exceeded
+
+    let escaped_response: Vec<Response> = cli_b.receive(
+        "{\"jsonrpc\":\"2.0\",\"result\":2,\"id\":\"line\\none\"}",
+    )?
+    assert escaped_response.len() == 1 && !cli_b.is_pending(Id.str("line\none"))
+
+    let null_response: Vec<Response> = cli_b.receive(
+        "{\"jsonrpc\":\"2.0\",\"result\":3,\"id\":null}",
+    )?
+    assert null_response.len() == 1 && !cli_b.is_pending(Id.null())
+    assert cli_b.pending_count() == 8
 
     cli_a.clear_pending()
     cli_b.clear_pending()
@@ -1732,7 +1756,24 @@ test "IdView.RawString validates raw JSON string bodies before encoding" {
     } catch {
         Error { kind, at, .. } => (kind is .ParseError) && at == 3,
     }
+    // Valid 2-byte UTF-8 ("é") at offset 1 followed by invalid byte 0xFF at offset 4.
+    let bad_utf8_after_multibyte: [u8; 5] = [0x61, 0xC3, 0xA9, 0x62, 0xFF]
+    let rejected_after_multibyte: bool = try {
+        let _ = IdView.RawString.from_raw(bad_utf8_after_multibyte)?
+        false
+    } catch {
+        Error { kind, at, .. } => (kind is .ParseError) && at == 4,
+    }
+    // Valid 2-byte UTF-8 ("é") at offset 1 followed by truncated 3-byte sequence ending at offset 5.
+    let truncated_utf8: [u8; 5] = [0x61, 0xC3, 0xA9, 0xE2, 0x82]
+    let rejected_truncated: bool = try {
+        let _ = IdView.RawString.from_raw(truncated_utf8)?
+        false
+    } catch {
+        Error { kind, at, .. } => (kind is .ParseError) && at == 5,
+    }
     assert rejected_a && rejected_b && rejected_after_escape
+        && rejected_after_multibyte && rejected_truncated
 }
 
 test "parse_id and parse_id_bytes enforce options.max_payload_bytes" {
