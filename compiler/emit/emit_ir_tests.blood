@@ -56,6 +56,8 @@ test "emit_ir: bootstrap.ps1 carries Windows clang.exe, single-quoted @linkFlags
     assert !ps1.contains("& $$cc -fms-runtime-lib=dll")
     assert ps1.contains("MANIFEST.txt")
     assert ps1.contains("scoop\\apps\\llvm\\current\\bin\\clang.exe")
+    assert ps1.contains("Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin\\clang.exe")
+    assert ps1_arm.contains("Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Tools\\Llvm\\ARM64\\bin\\clang.exe")
     assert ps1.contains("Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm")
     for d in blood.drive_core.windows_llvm_dirs_for("ARM64") {
         assert ps1.contains("'$d\\clang.exe'")
@@ -640,6 +642,26 @@ test "emit_ir: emit_ir_stage_native reads each source once and matches manifest 
     }
 }
 
+test "emit_ir: report the requested output directory when mkdir fails" {
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("emit-ir-mkdir")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_replace(mut disk, "$dir/file", std.bytes.of_str("x"))?
+        let out = "$dir/file/out"
+        let cc = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: [] }
+        let man = ""
+        let failed = try {
+            let _ = emit_ir_files(mut disk, out, cc.target, cc, NativeLinkSpec {}, mut man, [])?
+            false
+        } catch {
+            EmitFault.Io { op, code, path } => { assert op is .Mkdir; assert path == out; code != 0 }
+            _ => ?
+        }
+        assert failed
+    }
+}
+
 test "emit_ir: emit_ir_stage_native clears stale native dir and fails closed on non-ENOENT remove_all errors" {
     provide { std.os.Libc } {
         let dir = blood.drive_core.scratch_work_dir("emit-ir-stage-remove")?
@@ -666,7 +688,7 @@ test "emit_ir: emit_ir_stage_native clears stale native dir and fails closed on 
             let _ = emit_ir_stage_native(mut sdisk, not_a_dir, NativeLinkSpec {})?
             0i32
         } catch {
-            EmitFault.Io { code } => code
+            EmitFault.Io { op, code, path } => { assert op is .Remove; assert path == "$not_a_dir/native"; code }
             _ => ?
         }
         // On Windows, opening `<file>/native` yields ERROR_PATH_NOT_FOUND -> ENOENT, which remove_all treats as already absent.
@@ -691,7 +713,7 @@ test "emit_ir: emit_ir_stage_native clears stale native dir and fails closed on 
                     let _ = emit_ir_stage_native(mut sdisk, out_dir, NativeLinkSpec {})?
                     0i32
                 } catch {
-                    EmitFault.Io { code } => code
+                    EmitFault.Io { op, code, path } => { assert op is .Remove; assert path == native_dir; code }
                     _ => ?
                 }
                 assert perm_code == std.os.EACCES
@@ -905,7 +927,7 @@ test "emit_ir: blank target resolves via host target for bootstrap.ps1 and Windo
         let man_win = "schema: b2.seed.ir.v1\ntarget: \n"
         let _ = emit_ir_files(mut d_win, "out-win", "", cc, NativeLinkSpec { c_sources: ["pkg/impl.c"] }, mut man_win, [u.clone()])?
         assert blood.drive_core.disk_read(mut d_win, "out-win/bootstrap.ps1")?.len() > 0u64
-        assert man_win.contains("-fms-runtime-lib=dll")
+        for wf in WINDOWS_NATIVE_FORWARD_FLAGS { assert man_win.contains(wf) }
 
         // Unrecognized non-blank target still fails closed even when host target is Windows.
         let d_bad = blood.drive_core.mem_files()
