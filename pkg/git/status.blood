@@ -220,14 +220,14 @@ pub fn status(
             let prev: u8 = conflict_masks.get_cloned(p) ?? 0u8
             conflict_masks.insert(p, prev | bit)
         }
-        conflict_masks.for_each(|p: str, mask: u8| {
+        conflict_masks.for_each { p, mask =>
             entries.insert(p.clone(), Entry {
                 path: p.clone(),
                 index: IndexState.Unchanged,
                 worktree: WorktreeState.Unchanged,
                 conflict: conflict_from_mask(mask),
             })
-        })
+        }
     }
 
     // 2. Staged changes: HEAD tree vs stage-0 index (O(1) via TREE cache-tree when clean)

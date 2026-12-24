@@ -313,7 +313,7 @@ pub fn list_refs(repo: git.Repo, prefix: str) -> Vec<Ref> needs { std.sys.Fs } f
     loop {
         match by_name.pop_first() {
             .Some((k, r)) => {
-                if prefix.len() == 0u64 || std.text.starts_with(k, prefix) { out.push(move r) }
+                if prefix.len() == 0 || std.text.starts_with(k, prefix) { out.push(move r) }
             },
             .None => break,
         }
