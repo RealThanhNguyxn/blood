@@ -1,5 +1,5 @@
 /// Worker layer-shareability, spawn, and callback-argument crossing checks for `crossing.blood`.
-/// Covers service/layer reachability (`cx_worker_layers`, `cx_layer_violation`), `cx_spawn`, `cx_callback_arg`, and `cx_multi_arm_slot`.
+/// Covers service/layer reachability (`cx_worker_layers`, `cx_layer_violation`), `cx_spawn`, `cx_thread_spawn`, `cx_callback_arg`, and `cx_multi_arm_slot`.
 namespace blood.own;
 
 /// Whether `row` is a Blood service a `CallbackShareable` worker closure may forward
@@ -219,8 +219,7 @@ priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Opt
             if !(req is .Scoped) && cx_bound_need_unshareable(owner, self_row, env, param) {
                 return cx_service_violation(req)
             }
-            let kind: blood.SlotBoundKind = if req is .Stateless { .ServiceStateless } else { .ServiceShareable }
-            note_slot_bound(mut bounds, blood.SlotBound { slot: param, kind })
+            note_slot_bound(mut bounds, blood.SlotBound { slot: param, kind: service_crossing_bound(req) })
             return .None
         }
         blood.Evidence.Impl { slot, args, inner } => {
@@ -535,8 +534,7 @@ priv fn cx_callback_arg(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.
                 }
             }
         }
-        let bound_kind: blood.SlotBoundKind = match kind { .Scoped => .CallbackShareable, .Detached => .CallbackDetached }
-        note_slot_bound(mut bounds, blood.SlotBound { slot: blood.Ordinal.index(local).to_u32(), kind: bound_kind })
+        note_slot_bound(mut bounds, blood.SlotBound { slot: blood.Ordinal.index(local).to_u32(), kind: callback_crossing_bound(kind) })
         return .None
     }
     let ci = cx_worker_closure(g, defs, args[k]) ?? return match kind { .Scoped => cx_not_portable(), .Detached => cx_detached_capture() }

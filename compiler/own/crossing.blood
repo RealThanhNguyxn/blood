@@ -35,9 +35,35 @@ priv fn ServiceCrossing.of_bound(kind: blood.SlotBoundKind) -> ServiceCrossing f
     }
 }
 
+/// Published service-domain `SlotBoundKind` for `req` (free function so sibling `worker.blood`
+/// can call it; `priv` companion methods are file-local).
+priv fn service_crossing_bound(req: ServiceCrossing) -> blood.SlotBoundKind {
+    match req {
+        .Scoped | .Shareable => .ServiceShareable
+        .Stateless => .ServiceStateless
+    }
+}
+
 /// Callback crossing strength required of a callable value formal.
 @derive(Copy, Eq)
 priv enum CallbackCrossing { Scoped, Detached }
+
+/// Crossing strength required by a callback-domain `SlotBoundKind` (domain 2).
+priv fn CallbackCrossing.of_bound(kind: blood.SlotBoundKind) -> CallbackCrossing fails { blood.Unsupported } {
+    match kind {
+        .CallbackShareable => .Scoped
+        .CallbackDetached => .Detached
+        _ => fail sg_malformed(0)
+    }
+}
+
+/// Published callback-domain `SlotBoundKind` for `kind` (free function for sibling `worker.blood`).
+priv fn callback_crossing_bound(kind: CallbackCrossing) -> blood.SlotBoundKind {
+    match kind {
+        .Scoped => .CallbackShareable
+        .Detached => .CallbackDetached
+    }
+}
 
 /// Records `req` in `seen` and returns `true` only when `seen` did not already cover `req`, so a
 /// weaker `ServiceShareable` check never suppresses a later `ServiceStateless` check.
@@ -185,11 +211,7 @@ priv fn crossing_body(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cf
                                 .None => note_slot_bound(mut bounds, b)
                             }
                         } else if b.kind.is_callback() {
-                            let kind: CallbackCrossing = match b.kind {
-                                .CallbackShareable => .Scoped
-                                .CallbackDetached => .Detached
-                                _ => fail sg_malformed(0)
-                            }
+                            let kind = CallbackCrossing.of_bound(b.kind)?
                             if cx_callback_arg(g, root, owner, self_row, scope is .Root, env, domains, mut m, oracle, defs, args, b.slot, kind, mut bounds)? is .Some(v) { diags.push(cx_worker_diag(site, v)); break }
                         } else if type_args.len() != 0 {
                             if b.slot.to_u64() >= type_args.len() { fail sg_gap(i.to_u32(), .Generics) }

@@ -1,6 +1,8 @@
 /// What each graph op does to its operands: the one table the checker, the planner and lower will
 /// read instead of matching ops themselves (flow rebuild step 2.1, CFG-TYPES.md section 4). Never
 /// what the checker chose: a Value use stays Choose until the plan says Read, Copy or Take.
+/// Also owns the shared local-write queries (`local_writes`, `local_immutable`,
+/// `collect_body_mutations`, and `collect_closures_writes`).
 namespace blood.cfg
 
 @derive(Eq, Copy)
@@ -212,19 +214,22 @@ priv fn write_place_root(g: Cfg, pid: PlaceId) -> WriteRoot {
 priv fn write_arg_root(g: Cfg, uses: Vec<UseSite>, defs: Vec<Option<OpId>>, arg: Arg) -> WriteRoot {
     let site_opt: Option<UseId> = match arg {
         .Site { site } => .Some(site)
-        .Temp { temp } => if defs.len() != 0 {
+        .Temp { temp } => {
             let ti = blood.Ordinal.index(temp)
-            if ti >= defs.len() { return .Invalid }
-            match defs[ti] {
-                .Some(id) => {
-                    let oi = blood.Ordinal.index(id)
-                    if oi >= g.ops.rows.len() { return .Invalid }
-                    if g.ops.rows[oi] is .Read { site, .. } { .Some(site) } else { .None }
+            if ti >= g.temps.rows.len() { return .Invalid }
+            if defs.len() != 0 {
+                if ti >= defs.len() { return .Invalid }
+                match defs[ti] {
+                    .Some(id) => {
+                        let oi = blood.Ordinal.index(id)
+                        if oi >= g.ops.rows.len() { return .Invalid }
+                        if g.ops.rows[oi] is .Read { site, .. } { .Some(site) } else { .None }
+                    }
+                    .None => .None
                 }
-                .None => .None
+            } else {
+                g.arg_site(arg)
             }
-        } else {
-            g.arg_site(arg)
         }
     }
     let .Some(site) = site_opt else { return .Other }
@@ -373,10 +378,6 @@ priv fn collect_closure_writes_at(g: Cfg, parent_locals: Set<blood.LocalId>, dep
 }
 
 priv fn collect_closures_writes_at(g: Cfg, parent_locals: Set<blood.LocalId>, depth: u64, mut written: Set<blood.LocalId>) {
-    if depth > MAX_WRITE_DEPTH {
-        mark_all_written(g, parent_locals, mut written)
-        return
-    }
     let sink = LocalWriteSetSink {
         track: .Ignore,
         init: Set.new<blood.LocalId>(),

@@ -220,7 +220,7 @@ pub fn cfg_may_interrupt(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Optio
 
 priv fn sg_join_service_bound(acc: Option<blood.SlotBoundKind>, next: blood.SlotBoundKind) -> Option<blood.SlotBoundKind> {
     match acc {
-        .Some(prev) => .Some(blood.SlotBoundKind.join(prev, next))
+        .Some(prev) => .Some(prev.join(next))
         .None => .Some(next)
     }
 }

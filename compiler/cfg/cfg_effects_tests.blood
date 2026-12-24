@@ -248,6 +248,16 @@ test "shared local-write facts classify inits, mutations, capture policies, and 
     })
     assert local_writes(g_oob_use, l1, .MutOnly) is .Mutated
 
+    let g_oob_temp = base.clone()
+    blood.Column.append(mut g_oob_temp.ops, .Call {
+        dst: t0, callee: .Local { local: 0u32 },
+        args: [.Temp { temp: blood.Ordinal.of(99) }], type_args: [], evidence: [], conventions: [.Mut],
+    })
+    assert local_writes(g_oob_temp, l1, .MutOnly) is .Mutated
+    let oob_temp_set: Set<blood.LocalId> = Set.new<blood.LocalId>()
+    collect_body_mutations(g_oob_temp, g_oob_temp.uses.rows, [], mut oob_temp_set)
+    assert oob_temp_set.contains(l0) && oob_temp_set.contains(l1)
+
     // Depth 32 passes; depth 33 fails closed for both local_writes and collect_closures_writes.
     let nested = Cfg { entry: blood.Ordinal.of(0) }
     for _step in 0..32u64 {
