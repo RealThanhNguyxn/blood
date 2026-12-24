@@ -911,7 +911,7 @@ priv fn probe_metrics(sc: f32) -> ui.FontMetrics {
 }
 
 priv layer MockProbe(id: u64): ui.engine.HostTextProbe {
-    fn measure(_handle: u64, text: [u8], size_pt: f32, _face: u8) -> f32 {
+    fn measure(_handle: u64, text: [u8], size_pt: f32, _face: u32) -> f32 {
         let st = std.hot.box_take<ProbeState>(id)
         st.measure_calls = st.measure_calls + 1u64
         if text.len() > st.max_probe_len { st.max_probe_len = text.len() }
@@ -943,7 +943,7 @@ priv layer MockProbe(id: u64): ui.engine.HostTextProbe {
 }
 
 priv layer StaticMockProbe(char_w: f32, space_w: f32): ui.engine.HostTextProbe {
-    fn measure(_handle: u64, text: [u8], size_pt: f32, _face: u8) -> f32 {
+    fn measure(_handle: u64, text: [u8], size_pt: f32, _face: u32) -> f32 {
         let sc = size_pt / 13.0
         span_mock_width(text, char_w * sc, space_w * sc)
     }
@@ -1758,7 +1758,7 @@ test "Android reader exposes only the sheet and skips the UIKit projection" {
     let _ = s.inner.window.step_with(app, mut shell, ui.OutlineText {}, sheet_draw)
     let actions: Vec<ui.android.ReaderAction> = []
     let tree = s.project_reader(actions.view_of())
-    assert tree.len() == 61u64
+    assert tree.len() == 69u64
     assert std.bytes.load_u32_le(tree.view_of(), 8u64) == 1u32
     assert std.bytes.load_u64_le(tree.view_of(), 12u64) == ui.key("root").child("sheet").child("close").bits
 }
@@ -1804,4 +1804,55 @@ test "the unfocused Android message preserves explicit line breaks" {
     assert e.write(s, id, mut data) == 87u64
     let height = s.inner.window.slab.shown.presented[field.node.to_u64()].h
     assert std.f32.from_bits(std.bytes.load_u32_le(data, 36u64)) == height - 8.0
+}
+
+priv fn reply_draw(app: AndroidFieldApp, mut v: ui.View<AndroidFieldMsg>) {
+    let _ = app
+    v.col("reply", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.text("first", "Introduction", ui.StyleId.none())
+        v.describe_heading()
+        v.text("body", "Paragraph", ui.StyleId.none())
+        v.text("second", "Conclusion", ui.StyleId.none())
+        v.describe_heading()
+    }
+}
+
+test "screen readers distinguish headings from the paragraph between them" {
+    let s = ui.android.Surface.new<AndroidFieldMsg>(32u64, .Dark)
+    let app = AndroidFieldApp {}
+    ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 4800, 6400, 100u64), reply_draw, android_field_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, reply_draw)
+    let root = ui.key("reply")
+    let .Some(first) = s.inner.window.a11y.node(root.child("first")) else { assert false; return }
+    let .Some(body) = s.inner.window.a11y.node(root.child("body")) else { assert false; return }
+    let .Some(second) = s.inner.window.a11y.node(root.child("second")) else { assert false; return }
+    assert first.role is .Heading
+    assert body.role is .Label
+    assert second.role is .Heading
+    let actions: Vec<ui.android.ReaderAction> = []
+    let plain = s.project_reader(actions.view_of())
+    actions.push(ui.android.ReaderAction { id: first.id, label: "Select text" })
+    actions.push(ui.android.ReaderAction { id: first.id, label: "Quote" })
+    let tree = s.project_reader(actions.view_of())
+    assert tree.len() == plain.len() + 16u64 + "Select text".len + "Quote".len
+}
+
+priv fn password_draw(s: AndroidFieldApp, mut v: ui.View<AndroidFieldMsg>) {
+    let e = ui.android.Editor { keyboard: .Password, value: s.text.clone(), placeholder: "Example secret" }
+    e.declare(mut v, "pass", "Password", ui.Style {})
+}
+
+test "Android reads the password name and paints its example separately" {
+    let s = ui.android.Surface.new<AndroidFieldMsg>(32u64, .Dark)
+    let app = AndroidFieldApp { text: "" }
+    ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 3840, 1280, 100u64), password_draw, android_field_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, password_draw)
+    let field = s.inner.window.slab.v.fields[0u64]
+    assert field.value_len == 0u32
+    assert run_text_eq(s.inner.window.slab.v.decl.bytes.view_of(), s.inner.shell.core.fb.runs[0u64], "Example secret")
+    let tree = s.inner.window.a11y
+    let .Some(node) = tree.node(field.id) else { assert false; return }
+    assert node.label_len == 8u32
+    for i in 0u64..8u64 { assert tree.curr.name_bytes()[node.label_at.to_u64() + i] == "Password".byte(i) }
+    assert node.value_len == 0u32
 }

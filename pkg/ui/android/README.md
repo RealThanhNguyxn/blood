@@ -90,6 +90,13 @@ x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
 ends the pair; the remaining finger cannot tap. Handle these two events
 before routing common window events.
 
+During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
+Android sample. `a` is the current height, `b` the lower bound and the
+payload a little-endian u32 upper bound, all above navigation in sixteenths
+of a dp. `mods` is 1 during motion and 0 at the end. Follow the current
+height directly, including reversals. Keep using `EV_EDGES` for initial
+layout and changes outside animations.
+
 ## Touch gestures
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
@@ -112,6 +119,15 @@ The keyboard gets Back first. With the keyboard closed, the View queues
 Escape down and up on the app thread. Android can decide where Back goes
 even if that thread is busy. At the root, omit the bit so Android handles
 leaving the Activity with its normal animation.
+
+For interactive previews, return `ui.android.REQ_BACK_PREVIEW` instead of
+`REQ_BACK` until the layer closes. Handle `ui.android.EV_BACK` on the app
+thread. On Android 14+ a swipe sends `BACK_START`, then `BACK_PROGRESS`,
+then `BACK_CANCEL` or `BACK_COMMIT` in `mods`. The progress is
+`a.to_f32() / 10000.0` and `b` is the swipe edge (0 left, 1 right).
+Restore the layer on cancel. Dismiss it only on commit, which can also
+arrive alone with edge -1 for buttons and older Android versions. These
+callbacks replace the Escape pair. Request a frame for each visual update.
 
 ### NativeActivity
 
@@ -237,6 +253,11 @@ Message, set `max_height`; the editor scrolls past that height. Use
 s.entry.declare(mut v, "entry", "Message", ui.Style {})
 ```
 
+Pass the field name to `declare`. For a different empty-field example, set
+`Editor.placeholder` (for example, `"At least 12 characters"`) and keep
+`"Password"` as the label. Android exposes the name even when the example
+is visible. An empty placeholder uses the label as before.
+
 In the event callback, pass the field id, event and payload to
 `model.entry.receive(id, ev, text)` before normal routing. Invalidate the
 scene on true. On `EV_SUBMIT`, check the id and revision in the first two
@@ -259,6 +280,10 @@ saving passwords. Android handles composition, selection handles and clipboard
 shortcuts in the focused field. The Activity keeps its own Back callbacks.
 
 ### Screen readers
+
+Call `v.describe_heading()` immediately after `v.text(...)` or `v.text_box(...)`
+to make that text a TalkBack heading. It keeps the same key, style and
+named actions. It has no default click action.
 
 `BloodView` listens for Android accessibility services. `EV_ACCESS` sets
 `ev.a` to 1 when a service requests the tree and 0 when the last one disconnects.

@@ -2,7 +2,7 @@
 
 Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
 
-`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. Add `std.tasks.SimClock` for virtual time. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `PoolTasks` and some `std` calls (`std.text.with_capacity`) make a test native; `--engine vm` refuses it.
+`blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers. There `std.tasks.sleep` takes no real time; `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `std.tasks.sleep` can block. Real services, `PoolTasks` and some `std` calls (`std.text.with_capacity`) make a test native; `--engine vm` refuses it.
 
 On WebAssembly, tasks run one after another. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
 

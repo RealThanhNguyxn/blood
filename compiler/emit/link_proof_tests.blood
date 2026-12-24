@@ -1815,6 +1815,45 @@ test "lp_classify_ld_flag gates platforms, argument arity, and fails closed" {
     assert !lp_preflight_ld_flags(["-syslibroot", "/sr"], false, false, false)
 }
 
+test "lp_classify_ld_flag and prove_native_inputs admit exact -Wl,/SUBSYSTEM:WINDOWS only on Windows" {
+    let flag = blood.drive_core.WINDOWS_GUI_SUBSYSTEM_FLAG
+    assert lp_classify_ld_flag(flag, .None, false, true, false) == .Some(.Pure)
+    assert lp_classify_ld_flag(flag, .None, false, false, false) is .None
+    assert lp_classify_ld_flag(flag, .None, false, false, true) is .None
+    assert lp_classify_ld_flag(flag, .None, true, false, false) is .None
+    for bad in [
+        "-Wl,/subsystem:windows",
+        "/SUBSYSTEM:WINDOWS",
+        "-Wl,/SUBSYSTEM:WINDOWS,10.0",
+        "-Wl,/SUBSYSTEM:WINDOWS,--plugin,x.so",
+        "-Wl,/SUBSYSTEM:CONSOLE",
+    ] {
+        assert lp_classify_ld_flag(bad, .None, false, true, false) is .None
+    }
+    provide { std.os.Libc } {
+        let old_lib = provide { std.sys.SystemEnv } { std.sys.Env.var("LIB") }
+        defer {
+            if old_lib is .Some(lv) { blood.drive_core.host_setenv("LIB", lv) } else { native_test_unsetenv("LIB") }
+        }
+        native_test_unsetenv("LIB")
+        let win_mem = blood.drive_core.mem_files()
+        let cc_win = CcIdentity { version: "clang-21", target: "x86_64-pc-windows-msvc", flags: ["-O0"] }
+        let .Some(p_cli) = prove_native_inputs(NativeLinkSpec {}, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut win_mem) else {
+            assert false
+            return
+        }
+        let gui_spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { ld_flags: [flag] } }
+        let .Some(p_gui) = prove_native_inputs(gui_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut win_mem) else {
+            assert false
+            return
+        }
+        assert !p_gui.input_digest.eq(p_cli.input_digest)
+        let elf_mem = blood.drive_core.mem_files()
+        let cc_elf = CcIdentity { version: "clang-21", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        assert prove_native_inputs(gui_spec, .Release, .Executable, "", "/objs", "clang", cc_elf, mut elf_mem) is .None
+    }
+}
+
 test "lp_preflight leaves android-arm64 unreceipted" {
     provide { std.os.Libc } {
         let mem = blood.drive_core.mem_files()
@@ -2814,5 +2853,46 @@ test "link_package_with_proof sweeps dead Blood-owned .b2-link dirs beside outpu
         let out_bytes = std.bytes.Bytes.new()
         std.os.read_file(collide_bin, mut out_bytes)?
         assert std.bytes.eq(out_bytes.view_of(), b"BIN")
+    }
+}
+
+test "prove_native_inputs declines native Linux Clang PGO-generate and sanitizer image links" {
+    let lx = blood.drive_core.LINUX_X64
+    let arm = blood.drive_core.LINUX_ARM64
+    let mac = blood.drive_core.MACOS_ARM64
+    let pgo_gen: Vec<str> = ["-O3", "-fprofile-generate"]
+    let pgo_use: Vec<str> = ["-O3", "-fprofile-use=/tmp/p.profdata"]
+    let asan: Vec<str> = ["-O0", "-fsanitize=address"]
+    assert proof_declines_linux_clang_rt_for_host(lx, lx, "clang", .Executable, .Release, pgo_gen)
+    assert proof_declines_linux_clang_rt_for_host(lx, lx, "clang-25", .Executable, .Dev, asan)
+    assert proof_declines_linux_clang_rt_for_host(
+        lx, lx, "clang", .CDylib, .Release, ["-O2", "-fsanitize=thread"],
+    )
+    assert !proof_declines_linux_clang_rt_for_host(lx, lx, "clang", .Executable, .Release, ["-O3"])
+    assert !proof_declines_linux_clang_rt_for_host(lx, lx, "clang", .Executable, .Release, pgo_use)
+    assert !proof_declines_linux_clang_rt_for_host(lx, lx, "clang", .Executable, .Dev, pgo_gen)
+    assert !proof_declines_linux_clang_rt_for_host(lx, lx, "clang", .StaticLib, .Release, pgo_gen)
+    assert !proof_declines_linux_clang_rt_for_host(arm, lx, "clang", .Executable, .Release, pgo_gen)
+    assert !proof_declines_linux_clang_rt_for_host(lx, mac, "clang", .Executable, .Release, pgo_gen)
+    assert !proof_declines_linux_clang_rt_for_host(lx, lx, "gcc", .Executable, .Dev, asan)
+    if std.os.linux() {
+        provide { std.os.Libc } {
+            let host = blood.drive_core.physical_host_target()
+            let t = host.triple()
+            let mem = blood.drive_core.mem_files()
+            let cc_pgo = CcIdentity { version: "clang 25", target: t.clone(), flags: pgo_gen }
+            let cc_asan = CcIdentity { version: "clang 25", target: t.clone(), flags: asan }
+            let cc_plain = CcIdentity { version: "clang 25", target: t, flags: ["-O3"] }
+            let empty = NativeLinkSpec {}
+            assert prove_native_inputs(
+                empty.clone(), .Release, .Executable, "", "/objs", "clang", cc_pgo, mut mem,
+            ) is .None
+            assert prove_native_inputs(
+                empty.clone(), .Dev, .Executable, "", "/objs", "clang", cc_asan, mut mem,
+            ) is .None
+            assert prove_native_inputs(
+                empty, .Release, .Executable, "", "/objs", "clang", cc_plain, mut mem,
+            ) is .Some(_)
+        }
     }
 }
