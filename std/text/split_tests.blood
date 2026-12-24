@@ -162,3 +162,14 @@ test "join_slow preserves multi-byte UTF-8 across fast and slow boundaries" {
         check_join(long, sep)
     }
 }
+
+test "join accepts a borrowed [str] slice as well as a Vec" {
+    let parts: Vec<str> = ["a", "b", "c"]
+    let view: [str] = parts.view_of()
+    assert std.text.join(view, ", ") == "a, b, c"
+    assert std.text.join(parts, ", ") == "a, b, c"
+    let empty: Vec<str> = Vec.new()
+    assert std.text.join(empty.view_of(), ", ") == ""
+    let one: Vec<str> = ["only"]
+    assert std.text.join(one.view_of(), ", ") == "only"
+}
