@@ -63,7 +63,8 @@ test "for mut: an empty walk touches nothing" {
         x = x + 1
         steps += 1
     }
-    assert steps == 0 && v.is_empty()
+    assert steps == 0
+    assert v.is_empty()
 }
 /// A block literal passed as an argument runs where it is called; it reads the bound element.
 priv fn for_mut_each(f: (u64) -> u64) -> u64 { f(3u64) }

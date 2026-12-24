@@ -2082,10 +2082,10 @@ test "cap sandbox: a zero-cap root cannot launder a trait impl's Fs need through
 
 /// Adds the real signatures of the `std.os` functions in `names`, read from the file `path`, so a
 /// test probes them and not copies of their needs rows. Only the bodies are stubs.
-priv fn cs_world_add_real(mut w: CsWorld, path: str, names: Vec<str>) needs { std.os.Libc } fails { blood.Rejected, blood.Unsupported, std.os.Errno, std.NotFound } {
+priv fn CsWorld.add_real(mut w: CsWorld, path: str, names: Vec<str>) needs { std.os.Libc } fails { blood.Rejected, blood.Unsupported, std.os.Errno, NotFound, Malformed } {
     let bytes = std.bytes.Bytes.new()
     std.os.read_file(path, mut bytes)?
-    for line in std.text.split(std.text.from_utf8_lossy(bytes.view_of()), "\n") {
+    for line in std.text.split(std.text.from_utf8_slice(bytes.view_of())?, "\n") {
         if !std.text.starts_with(line, "pub fn std.os.") { continue }
         let header = std.text.strip_prefix(line, "pub fn std.os.")?
         if names.contains(std.text.split_once(header, "(")?.before) {
@@ -2094,17 +2094,18 @@ priv fn cs_world_add_real(mut w: CsWorld, path: str, names: Vec<str>) needs { st
     }
 }
 
-/// The R3 escape: `std.os.environ_bytes()` read the process's raw `environ` vector with no
+/// `std.os.environ_bytes()` once read the process's raw `environ` vector with no
 /// `needs` clause, so a `needs {}` pure function could dump every host secret.
 test "cap sandbox: a needs {} fn cannot read the process argv or environment" {
     let w = cs_world("std", "namespace std; enum Option<T> { None, Some { value: T } } struct Vec<T> { items: buf<T> }", "std/option_mock.blood")?
     w.names.prelude = blood.resolve.std_prelude()
     cs_world_add(mut w, "std.bytes", "namespace std.bytes; struct Bytes { len: u64 }", "std/bytes.blood")?
     cs_world_add(mut w, "std.sys", "namespace std.sys; service Env { fn var(name: str) -> u64; }", "std/sys/raw_words.blood")?
-    provide { std.os.Libc } { cs_world_add_real(mut w, "std/os.blood", ["argv0_bytes", "arg_bytes", "args_bytes", "environ_bytes"])? }
+    provide { std.os.Libc } { w.add_real("std/os.blood", ["argv0_bytes", "arg_bytes", "args_bytes", "environ_bytes"])? }
     for call in ["argv0_bytes()", "arg_bytes(0u64)", "args_bytes()", "environ_bytes()"] {
         let refused = cs_status(w, "namespace app; fn pure() needs {} { let _ = std.os.$call }", CS_APP, "app.pure")
-        assert std.text.starts_with(refused, "rej:service_wiring:") && refused.contains("std.sys.Env")
+        assert std.text.starts_with(refused, "rej:service_wiring:")
+        assert refused.contains("std.sys.Env")
         assert cs_status(w, "namespace app; fn held() needs { std.sys.Env } { let _ = std.os.$call }", CS_APP, "app.held") == "ok"
     }
 }
@@ -2114,7 +2115,7 @@ test "cap sandbox: raw filesystem operations require std.os.Libc" {
     cs_world_add(mut w, "std.os", "namespace std.os; extern service Libc { fn pid() -> i32 = \"getpid\"; } struct Errno { code: i32 }", "std/os.blood")?
     provide { std.os.Libc } {
         for path in ["std/sys/fs/os.blood", "std/sys/fs/stat.blood"] {
-            cs_world_add_real(mut w, path, ["mkdir", "rmdir", "fchmod", "lstat", "lstat_code"])?
+            w.add_real(path, ["mkdir", "rmdir", "fchmod", "lstat", "lstat_code"])?
         }
     }
     let probes: Vec<str> = [
