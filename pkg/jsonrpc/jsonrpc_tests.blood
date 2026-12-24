@@ -1591,7 +1591,6 @@ test "Client BTreeSet tracks int, string, escaped-string, and null IDs" {
     let cli_b: Client = Client.with_config(Client.Config { max_pending: 10, initial_id: 100 })
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
 
-    // Populate 8 integer IDs and 8 string IDs.
     let int_ids: Vec<Id> = []
     for _ in 0..8 {
         buf.clear()
@@ -1651,7 +1650,6 @@ test "Client BTreeSet tracks int, string, escaped-string, and null IDs" {
     }
     assert unknown_long && cli_b.pending_count() == 8
 
-    // Track an escaped string ID and a null ID, then verify max_pending is enforced.
     buf.clear()
     cli_b.call_with_id_no_params_into(Id.str("line\none"), "ping", mut buf)?
     buf.clear()

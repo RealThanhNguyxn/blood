@@ -58,9 +58,9 @@ Pure-Blood, zero-`unsafe`, zero-FFI, transport-independent JSON-RPC 2.0 implemen
 - **Client:** `Client.Config`, `Client` (`new`, `with_config`, `call*`, `call_with_id*`, `notify*`,
   `begin_batch`, `begin_batch_with_capacity`, `begin_batch_into`, `receive_one_typed`,
   `receive_with`, `receive`, `request`, `request_into`, `pending_count`, `is_pending`, `cancel`,
-  `clear_pending`), `BatchBuilder`. Pending integer and string IDs are stored in `std.BTreeSet`
-  for deterministic, worst-case `O(log n)` tracking without requiring a hash key, keeping
-  `caps: []`.
+  `clear_pending`), `BatchBuilder`. The client caches one integer ID inline and stores remaining
+  integers and string IDs in `std.BTreeSet`, with `O(log n)` key comparisons per lookup,
+  insertion, or removal and no hash key, keeping `caps: []`.
 
 ## Verification
 

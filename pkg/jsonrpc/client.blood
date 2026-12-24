@@ -71,7 +71,7 @@ pub fn Client.is_pending(c: Client, id: Id) -> bool {
 /// Cancels and forgets a pending request `id`, returning `true` if it was pending.
 pub fn Client.cancel(mut c: Client, id: Id) -> bool {
     let removed: bool = match id {
-        Id.Int { value } => {
+        .Int(value) => {
             if c.has_fast_int && c.fast_int_id == value {
                 c.has_fast_int = false
                 true
@@ -80,7 +80,7 @@ pub fn Client.cancel(mut c: Client, id: Id) -> bool {
             }
         },
         .Str(value) => c.pending_str.remove(value),
-        Id.Null => {
+        .Null => {
             let had: bool = c.pending_null
             c.pending_null = false
             had
