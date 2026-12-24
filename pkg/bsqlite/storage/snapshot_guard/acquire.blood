@@ -251,7 +251,7 @@ priv fn pin_read_index(pin: std.SharedRwPin, mut bytes: std.bytes.Bytes) -> Guar
     if bytes.len() != GUARD_SHM_PREFIX { bytes.resize(GUARD_SHM_PREFIX, 0) }
     let dst = bytes.slice_mut(0, GUARD_SHM_PREFIX)
     if pin.copy_out(0, mut dst) != GUARD_SHM_PREFIX { fail .Busy }
-    inspect_index_inner(bytes.view_of())?
+    inspect_guard_index(bytes.view_of())?
 }
 
 /// One 48-byte header copy, 8-byte word by word through the pinned map (callers pass 8-aligned offsets 0 and 48).

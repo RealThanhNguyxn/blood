@@ -97,12 +97,12 @@ priv enum IndexRights { ReadOnly, ReadWrite }
 
 @inline
 pub fn bsqlite.internal.inspect_index(bytes: [u8]) -> Published fails { Error } {
-    inspect_index_inner(bytes)?.published
+    inspect_guard_index(bytes)?.published
 }
 
 @inline
 priv fn inspect_index(bytes: [u8]) -> Published fails { Error } {
-    inspect_index_inner(bytes)?.published
+    inspect_guard_index(bytes)?.published
 }
 
 /// Validate the post-header words (`nBackfill`, `nBackfillAttempted`, and
@@ -120,7 +120,8 @@ priv fn inspect_index_tail(bytes: [u8], frame: u32) -> u32 fails { Error } {
 }
 
 /// Validate and decode a `GUARD_SHM_PREFIX`-byte snapshot whose two 48-byte
-/// header copies have already been verified equal by the caller.
+/// header copies have already been verified equal by the caller. The leading
+/// length check is defensive; current callers already guarantee it.
 @inline
 priv fn inspect_index_matched(bytes: [u8]) -> GuardIndex fails { Error } {
     if bytes.len() < GUARD_SHM_PREFIX { fail .Busy }
@@ -149,7 +150,7 @@ priv fn inspect_index_matched(bytes: [u8]) -> GuardIndex fails { Error } {
     GuardIndex { published, backfill }
 }
 
-priv fn inspect_index_inner(bytes: [u8]) -> GuardIndex fails { Error } {
+priv fn inspect_guard_index(bytes: [u8]) -> GuardIndex fails { Error } {
     if bytes.len() < GUARD_SHM_PREFIX { fail .Busy }
     // Both copied 48-byte headers must be initialized and identical; the
     // native checksum covers the first 40 bytes (never the two checksum words).
