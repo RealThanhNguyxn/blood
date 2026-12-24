@@ -84,7 +84,6 @@ pub fn std.u64.mul_wide(lhs: u64, rhs: u64) -> std.u64.Wide {
 /// For a full 128-bit quotient when `w.hi >= d`, divide the high half first:
 /// `let (q_hi, r_hi) = (w.hi / d, w.hi % d)` then `std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo: w.lo }, d)?`.
 @inline
-@overflow(wrap)
 pub fn std.u64.div_rem_wide(w: std.u64.Wide, d: u64) -> (u64, u64) fails { std.DivByZero, std.Overflow } {
     if d == 0 { fail std.DivByZero {} }
     if w.hi >= d { fail std.Overflow {} }
